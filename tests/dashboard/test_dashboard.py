@@ -136,7 +136,8 @@ class TestDashboard:
         secret = c.store.one("finding", "oil", sensitivity="RESTRICTED")
         priya, ana = client("priya"), client("ana")
         priya.get(page)
-        assert "salary-of-alex" not in priya.page and "Pay note" not in priya.page
+        digest = c.store.one("artifact", "oil", path="salary-of-alex.txt").digest
+        assert "salary-of-alex" not in priya.page and "Pay note" not in priya.page and digest not in priya.page
         form = {**priya.form("accept"), "id": secret.id, "digest": secret.digest}
         assert priya.post("accept", **form, note="x") == 403 and c.store.rows("review", "oil") == []
         ana.get(page)
@@ -165,3 +166,14 @@ class TestDashboard:
             patch.setattr(c.runtime, "destroy", lambda name: (_ for _ in ()).throw(RuntimeUnavailableError("x")))
             assert priya.post("stop", **priya.form("stop"), note="Wrong") == 503
         assert c.get("oil", row.id).state == "CANCELLED" and list(c.staging.iterdir()) == []
+
+    def test_log_of_failed_box(self, world, tmp_path):
+        # Sample: A failed box printed a salary. Viewer sam cannot read it. Operator priya can.
+        c, _, _, client = world
+        row = c.request(tenant="oil", kind="work", goal="Fail", source=tmp_path / "in", actor=Actor("a"), spec=BoxSpec(
+            image="python:3.13.7-slim-bookworm", command=("python", "-c", "print('Pay of Alex'); raise SystemExit(3)")))
+        assert c.run(row) == "FAILED"
+        sam, priya = client("sam"), client("priya")
+        for person, seen in ((sam, False), (priya, True)):
+            assert person.get(f"/box?tenant=oil&id={row.id}") == 200
+            assert ("Pay of Alex" in person.page) is seen and "EXIT_3" in person.page

@@ -164,7 +164,8 @@ class Dashboard:
                 page.append(self._form(session, tenant, f.id, "refuse", f.digest))
         page.append("</table><h2>Files</h2><table>")
         page += [
-            f"<tr><td>{'Restricted file' if closed else escape(a.path)}<td>{a.size_bytes}<td>{a.digest}"
+            "<tr><td>Restricted file<td><td>" if closed
+            else f"<tr><td>{escape(a.path)}<td>{a.size_bytes}<td>{a.digest}"
             for a in held
         ]
         page.append("</table><h2>Receipts</h2><table>")
@@ -172,11 +173,16 @@ class Dashboard:
             f"<tr><td>{escape(s.id)}<td>{s.manifest_digest}"
             for s in self.store.rows("submission", tenant, execution_id=item)
         ]
+
+        def hidden(state: str | None) -> bool:
+            # Sample: A box failed. Viewer sam cannot read its log end. Operator priya can.
+            return closed or (state == "FAILED" and not (operator or restricted))
+
         page.append("</table><h2>Events</h2><table>")
         page += [
             f"<tr><td>{e.seq}<td>{escape(e.created_at[:19])}<td>{escape(e.state or '')}"
             f"<td>{escape(e.actor)}<td>{escape(e.reason_code or '')}<td><pre>"
-            f"{'Restricted note' if closed and e.note else escape(e.note or '')}</pre>"
+            f"{'Hidden note' if e.note and hidden(e.state) else escape(e.note or '')}</pre>"
             for e in self.store.rows("execution_event", tenant, execution_id=item)
         ]
         return "".join([*page, "</table>"])

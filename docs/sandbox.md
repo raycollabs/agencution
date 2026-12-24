@@ -22,15 +22,23 @@
 - A test box runs the code that it tests. Hostile code in that box can write a false test result. A person must review the change before the merge.
 - A listed host can receive data. List only hosts that you trust. One server can also hold other sites.
 - The dashboard listens on this computer only. Use a TLS proxy for access from another computer.
-- The log end of a failed box is visible to all users of the tenant.
+- The log end of a failed box is visible to users with the role `operator` or `restricted`.
 - Each controller has its own limit of active boxes. The limit is not shared.
 - Controllers on different hosts need the same staging folder to recover a box of another host.
 
 ## Rules for delivery
 
 - A change cannot touch a protected path. The check compares the two file trees and ignores letter case.
+- The default protected paths are `.github`, `CODEOWNERS`, `docs/CODEOWNERS`, and each `.gitattributes` and `.gitmodules` file. An entry `**/name` protects that file name in each folder.
+- A change cannot have names that Windows or macOS can read as another name, such as `GITHUB~1`.
+- Agencution uses the Git settings of its host. Do not let untrusted persons change them. Also use the branch rules of your Git server.
 - `deleted.txt` in the change folder lists the files to delete. It is a reserved name.
-- The flow keeps the ticket text of the first run. A later edit of the ticket has no effect on that run.
+- The flow keeps the ticket text of the first run. A later edit of the ticket has no effect on that run. The text is a file in the artifact folder, and `args_digest` of the first event refers to it. Keep that file.
 - If a person adds a commit to the pull request branch, the flow stops with `BRANCH_CHANGED`. It does not overwrite the commit.
 - If the main branch and the change both change one file, the merged commit needs a second approval.
 - A user without the role `restricted` sees no file names and no notes of a box that has a restricted finding.
+
+## Cleanup
+
+- `recover` destroys boxes that have no active record. It also removes staging folders of ended boxes and stopped copies after 24 hours.
+- If one read cannot return all active records, `recover` destroys nothing without a record.
