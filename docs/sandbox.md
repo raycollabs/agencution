@@ -9,6 +9,7 @@
 - A read-only copy of the input at `/in`. Its digest is checked before the start.
 - No network by default. With `allow_hosts`, one proxy permits only the listed `name:port` values.
 - The proxy refuses private addresses, unless the operator lists the host in `private_hosts`.
+- Damaged output puts the box on HOLD or ends it. It does not stop the other boxes.
 - No Docker socket and no store password in the box.
 - A secret check of all output. A match puts the box on HOLD.
 

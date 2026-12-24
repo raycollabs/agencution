@@ -77,6 +77,7 @@ class Controller:
         self.name = name or "controller-" + secrets.token_hex(4)
         self.lease_seconds = lease_seconds
         self.staging.mkdir(parents=True, exist_ok=True)
+        self.staging.chmod(0o700)
         self.mine: set[tuple[str, str]] = set()
 
     def _folder(self, tenant: str, execution_id: str) -> Path:
@@ -138,6 +139,8 @@ class Controller:
         shutil.rmtree(folder, ignore_errors=True)
         folder_digest(source)
         shutil.copytree(source, folder / "in")
+        for path in (folder / "in", *(folder / "in").rglob("*")):
+            path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o100 else 0o644)
         (folder / "spec.json").write_text(json.dumps(asdict(spec)), encoding="utf-8")
         parent = self.get(tenant, parent_id) if parent_id else None
         state = "APPROVED" if kind in self.policy.auto_run_kinds else "REQUESTED"
@@ -330,10 +333,21 @@ class Controller:
                 self.store, self.artifacts, row, self._folder(row.tenant, row.id) / "out",
                 self._move(row, "SUBMITTED", self.name),
             )
-        except (ManifestError, OSError) as error:
-            reason = "MANIFEST_REFUSED" if isinstance(error, ManifestError) else "STORAGE_ERROR"
+        except StoreConflictError as error:
+            now = self.get(row.tenant, row.id)
+            if (now.state, now.generation) != (row.state, row.generation):
+                raise
             if row.state != "HOLD":
-                note = str(error)[:900] if reason == "MANIFEST_REFUSED" else type(error).__name__
+                self.store.write(
+                    *self._move(row, "HOLD", self.name, "MANIFEST_REFUSED", str(error)[:900])
+                )
+            return "HOLD"
+        except StoreUnavailableError:
+            raise
+        except Exception as error:
+            reason = "STORAGE_ERROR" if isinstance(error, OSError) else "MANIFEST_REFUSED"
+            if row.state != "HOLD":
+                note = str(error)[:900] if isinstance(error, ManifestError) else type(error).__name__
                 self.store.write(*self._move(row, "HOLD", self.name, reason, note))
             return "HOLD"
         self._auto_accept(row, submission.id)

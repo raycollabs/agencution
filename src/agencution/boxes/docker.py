@@ -207,6 +207,16 @@ class DockerRuntime:
 
 
 def unpack(data: bytes, target: Path, limit: int, max_files: int = 10_000) -> None:
+    # Sample: The archive has a.txt two times. Raise OutputRefusedError, not a file error.
+    try:
+        _unpack(data, target, limit, max_files)
+    except OutputRefusedError:
+        raise
+    except (OSError, tarfile.TarError, ValueError) as error:
+        raise OutputRefusedError("The output cannot be stored: " + type(error).__name__) from None
+
+
+def _unpack(data: bytes, target: Path, limit: int, max_files: int) -> None:
     # Sample: Unpack a/b.json. The names ../x, /x and C:x raise OutputRefusedError.
     target.mkdir(parents=True)
     total = count = 0

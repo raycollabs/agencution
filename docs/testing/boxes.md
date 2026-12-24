@@ -9,6 +9,7 @@ Each test function has a sample walkthrough comment in its source.
 | `tests/records/test_schema.py` | TestSchema, TestRules, TestSharedAccessPostgres, TestSharedAccessSqlite | Equal schemas, fixed content, roles and tenants |
 | `tests/stores/test_stores.py` | TestStoreContract, TestFilesystem, TestStopDuringCommit, TestSqlite, TestPostgres, TestStoreCopy | Equal results, whole commits and safe copies |
 | `tests/boxes/test_boxes.py` | TestLifecycle, TestSubmit, TestIsolation, TestApproval, TestContinuation, TestExtend | One box from request to destruction |
+| `tests/boxes/test_hostile.py` | TestHostileOutput, TestInputMode | Damaged output and private input files |
 | `tests/boxes/test_egress.py` | TestEgress | Only listed hosts |
 | `tests/boxes/test_soak.py` | TestSoak | Two runs of 50 boxes, each with 3 killed controllers |
 | `tests/dashboard/test_dashboard.py` | TestDashboard | Roles, audit and web attacks |
