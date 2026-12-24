@@ -8,12 +8,12 @@ import threading
 import time
 from dataclasses import dataclass, field
 from html import escape
-from http.cookies import SimpleCookie
+from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
-from agencution.boxes import ActionDeniedError, Actor, Controller
+from agencution.boxes import ActionDeniedError, Actor, Controller, RuntimeUnavailableError
 from agencution.boxes.controller import ENDED
 from agencution.records import Review
 from agencution.stores import StoreConflictError, StoreUnavailableError, utc_now
@@ -96,6 +96,11 @@ class Dashboard:
             held = self.sessions.get(key)
         return held if held and held.ends > time.monotonic() else None
 
+    def logout(self, key: str) -> None:
+        # Sample: Priya signs out. Her session key has no effect after that.
+        with self.lock:
+            self.sessions.pop(key, None)
+
     def boxes(self, session: Session, tenant: str, dead: bool = False) -> str:
         # Sample: List the boxes of oil with state, cost and times. With dead, list failed boxes that have no retry.
         found = (self.controller.dead_letters(tenant) if dead
@@ -140,6 +145,8 @@ class Dashboard:
                 ">Extend<", ">Add 60 s<"))
         page.append("<h2>Findings</h2><table>")
         restricted = "restricted" in session.user.roles
+        closed = not restricted and self.store.one(
+            "finding", tenant, execution_id=item, sensitivity="RESTRICTED") is not None
         held = self.store.rows("artifact", tenant, execution_id=item, limit=10_000)
         files = {a.id: a.path for a in held}
         for f in self.store.rows("finding", tenant, execution_id=item):
@@ -157,7 +164,7 @@ class Dashboard:
                 page.append(self._form(session, tenant, f.id, "refuse", f.digest))
         page.append("</table><h2>Files</h2><table>")
         page += [
-            f"<tr><td>{escape(a.path)}<td>{a.size_bytes}<td>{a.digest}"
+            f"<tr><td>{'Restricted file' if closed else escape(a.path)}<td>{a.size_bytes}<td>{a.digest}"
             for a in held
         ]
         page.append("</table><h2>Receipts</h2><table>")
@@ -168,7 +175,8 @@ class Dashboard:
         page.append("</table><h2>Events</h2><table>")
         page += [
             f"<tr><td>{e.seq}<td>{escape(e.created_at[:19])}<td>{escape(e.state or '')}"
-            f"<td>{escape(e.actor)}<td>{escape(e.reason_code or '')}<td><pre>{escape(e.note or '')}</pre>"
+            f"<td>{escape(e.actor)}<td>{escape(e.reason_code or '')}<td><pre>"
+            f"{'Restricted note' if closed and e.note else escape(e.note or '')}</pre>"
             for e in self.store.rows("execution_event", tenant, execution_id=item)
         ]
         return "".join([*page, "</table>"])
@@ -207,6 +215,8 @@ class Dashboard:
         held = self.store.one("finding", tenant, id=item)
         if held is None:
             raise KeyError(item)
+        if held.sensitivity == "RESTRICTED" and "restricted" not in user.roles:
+            raise ActionDeniedError("Your role does not permit this action")
         if not note or held.status != "PROPOSED" or held.digest != form.get("digest"):
             raise StoreConflictError("The finding changed or has no reason")
         self.store.review(Review(
@@ -244,8 +254,14 @@ class Dashboard:
                 self.wfile.write(page)
 
             def held(self) -> Session | None:
-                cookie = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
-                return app.session(cookie.value) if cookie else None
+                return app.session(self.key())
+
+            def key(self) -> str:
+                try:
+                    cookie = SimpleCookie(self.headers.get("Cookie", "")).get(COOKIE)
+                except CookieError:
+                    return ""
+                return cookie.value if cookie else ""
 
             def answer(self, work: Any) -> None:
                 if self.headers.get("Host") != app.address:
@@ -260,6 +276,8 @@ class Dashboard:
                     self.reply(409, f"<p class=error>{escape(str(error))}")
                 except StoreUnavailableError:
                     self.reply(503, "<p class=error>The store is not available")
+                except RuntimeUnavailableError:
+                    self.reply(503, "<p class=error>Docker is not available. Read the state of the box")
 
             def do_GET(self) -> None:
                 self.answer(self.show)
@@ -295,7 +313,11 @@ class Dashboard:
                     f"<a href='/failed?tenant={quote(t)}'>{escape(t)} failed</a>"
                     f"<a href='/search?tenant={quote(t)}'>{escape(t)} findings</a>" for t in tenants
                 )
-                self.reply(200, f"<nav>{links}{escape(session.user.id)}</nav>{body}")
+                leave = (
+                    f"<form method=post action=/logout><input type=hidden name=csrf value='{session.csrf}'>"
+                    "<button>Sign out</button></form>"
+                )
+                self.reply(200, f"<nav>{links}{escape(session.user.id)}{leave}</nav>{body}")
 
             def change(self) -> None:
                 if self.headers.get("Origin") != app.url:
@@ -318,6 +340,10 @@ class Dashboard:
                     form.get("csrf", "").encode(), session.csrf.encode()
                 ):
                     raise ActionDeniedError("Sign in first")
+                if action == "logout":
+                    app.logout(self.key())
+                    cookie = f"{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+                    return self.reply(303, Location="/", Set_Cookie=cookie)
                 if action not in ("approve", "stop", "extend", "accept", "refuse"):
                     raise KeyError(action)
                 box = app.act(session, action, form)

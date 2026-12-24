@@ -10,8 +10,11 @@ Each test function has a sample walkthrough comment in its source.
 | `tests/stores/test_stores.py` | TestStoreContract, TestFilesystem, TestStopDuringCommit, TestSqlite, TestPostgres, TestStoreCopy | Equal results, whole commits and safe copies |
 | `tests/boxes/test_boxes.py` | TestLifecycle, TestSubmit, TestIsolation, TestApproval, TestContinuation, TestExtend | One box from request to destruction |
 | `tests/boxes/test_hostile.py` | TestHostileOutput, TestInputMode | Damaged output and private input files |
+| `tests/boxes/test_recovery.py` | TestCleanup, TestRequestAtOnce, TestContainerRuntime | Safe cleanup, kept output, and one box for one request key |
+| `tests/boxes/test_values.py` | TestValues | Limits, secret forms and manifest numbers |
 | `tests/boxes/test_egress.py` | TestEgress | Only listed hosts |
 | `tests/boxes/test_soak.py` | TestSoak | Two runs of 50 boxes, each with 3 killed controllers |
-| `tests/dashboard/test_dashboard.py` | TestDashboard | Roles, audit and web attacks |
+| `tests/dashboard/test_dashboard.py` | TestDashboard | Roles, audit, restricted findings, sign-out and web attacks |
+| `tests/cases/test_change.py` | TestProtectedPaths, TestBranch | Protected files, file modes and commits of a person |
 | `tests/cases/` | TestCareer, TestBulk, TestLake, TestDelivery, TestConnectors | The four user cases, and the Jira and GitHub connectors against a local server |
 | `tests/app/test_app.py` | TestCommandLine, TestMcp | Commands and agent tools |

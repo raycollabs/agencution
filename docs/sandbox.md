@@ -16,9 +16,21 @@
 ## Limits
 
 - Docker shares the host kernel. A kernel fault can break the isolation. Use a virtual machine for hostile code.
+- To use gVisor, install it and set `container_runtime = "runsc"` in `[runtime]`. If it is absent, the box does not start. The tests do not run with gVisor.
+- One namespace must have one store. The default namespace comes from the path of the staging folder. If you set `namespace`, use another value for each project.
 - The secret check finds common forms only. It does not find all private data.
 - A test box runs the code that it tests. Hostile code in that box can write a false test result. A person must review the change before the merge.
-- A listed host can receive data. List only hosts that you trust.
+- A listed host can receive data. List only hosts that you trust. One server can also hold other sites.
 - The dashboard listens on this computer only. Use a TLS proxy for access from another computer.
+- The log end of a failed box is visible to all users of the tenant.
 - Each controller has its own limit of active boxes. The limit is not shared.
 - Controllers on different hosts need the same staging folder to recover a box of another host.
+
+## Rules for delivery
+
+- A change cannot touch a protected path. The check compares the two file trees and ignores letter case.
+- `deleted.txt` in the change folder lists the files to delete. It is a reserved name.
+- The flow keeps the ticket text of the first run. A later edit of the ticket has no effect on that run.
+- If a person adds a commit to the pull request branch, the flow stops with `BRANCH_CHANGED`. It does not overwrite the commit.
+- If the main branch and the change both change one file, the merged commit needs a second approval.
+- A user without the role `restricted` sees no file names and no notes of a box that has a restricted finding.

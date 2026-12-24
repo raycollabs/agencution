@@ -8,11 +8,12 @@ import urllib.request
 
 import pytest
 
-from agencution.boxes import Actor, BoxSpec
+from agencution.boxes import Actor, BoxSpec, RuntimeUnavailableError
 from agencution.dashboard import Dashboard, User
 
 CODE = """
 import json
+open("/out/salary-of-alex.txt", "w").write("x")
 json.dump({"findings": [
  {"key": "a", "kind": "RISK", "title": "<script>alert(1)</script>", "statement": "Refund risk"},
  {"key": "b", "kind": "RISK", "title": "Salary list", "statement": "Private pay", "sensitivity": "RESTRICTED"}]},
@@ -65,7 +66,8 @@ def world(build, tmp_path):
                     actor=Actor("agent-7"),
                     spec=BoxSpec(image="python:3.13.7-slim-bookworm", command=("python", "-c", CODE)))
     users = [User(n, hashlib.sha256(("token-" + n).encode()).hexdigest(), frozenset({t}), frozenset(r))
-             for n, t, r in (("sam", "oil", ()), ("priya", "oil", ("operator",)), ("lee", "gas", ("operator",)))]
+             for n, t, r in (("sam", "oil", ()), ("priya", "oil", ("operator",)), ("lee", "gas", ("operator",)),
+                             ("ana", "oil", ("operator", "restricted")))]
     app = Dashboard(c, users)
     app.start()
     yield c, row, app, lambda name: Client(app.url, "token-" + name)
@@ -124,3 +126,42 @@ class TestDashboard:
         assert priya.get("/") == 401 and priya.post("login", token="bad") == 403
         with pytest.raises(ValueError):
             Dashboard(app.controller, [], host="0.0.0.0")
+
+    def test_restricted_finding(self, world):
+        # Sample: Priya has no role restricted. She sees no file name or note, and cannot accept the finding. Ana can.
+        c, row, _, client = world
+        c.approve("oil", row.id, c.request_digest(row), Actor("priya", frozenset({"operator"}), person=True), "Pay note")
+        c.run_all()
+        page = f"/box?tenant=oil&id={row.id}"
+        secret = c.store.one("finding", "oil", sensitivity="RESTRICTED")
+        priya, ana = client("priya"), client("ana")
+        priya.get(page)
+        assert "salary-of-alex" not in priya.page and "Pay note" not in priya.page
+        form = {**priya.form("accept"), "id": secret.id, "digest": secret.digest}
+        assert priya.post("accept", **form, note="x") == 403 and c.store.rows("review", "oil") == []
+        ana.get(page)
+        assert "salary-of-alex" in ana.page and "Pay note" in ana.page
+        form = {**ana.form("accept"), "id": secret.id, "digest": secret.digest}
+        assert ana.post("accept", **form, note="Agreed") == 303
+
+    def test_sign_out(self, world):
+        # Sample: Priya signs out. Send her old cookie again. Check 401.
+        _, _, app, client = world
+        priya = client("priya")
+        priya.get("/")
+        old, form = priya.cookie, priya.form("logout")
+        assert priya.post("logout", csrf="bad") == 403 and priya.get("/") == 200
+        assert priya.post("logout", **form) == 303 and app.sessions == {}
+        priya.cookie = old
+        assert priya.get("/") == 401
+
+    def test_damaged_cookie_and_docker_failure(self, world, monkeypatch):
+        # Sample: Send the cookie a/b=1. Check 401. Docker stops. Priya stops the box. Check 503 and CANCELLED.
+        c, row, _, client = world
+        priya = client("priya")
+        assert priya.get("/", Cookie="a/b=1") == 401
+        priya.get(f"/box?tenant=oil&id={row.id}")
+        with monkeypatch.context() as patch:
+            patch.setattr(c.runtime, "destroy", lambda name: (_ for _ in ()).throw(RuntimeUnavailableError("x")))
+            assert priya.post("stop", **priya.form("stop"), note="Wrong") == 503
+        assert c.get("oil", row.id).state == "CANCELLED" and list(c.staging.iterdir()) == []
