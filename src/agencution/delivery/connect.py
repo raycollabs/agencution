@@ -82,9 +82,10 @@ class GitHubPulls:
         self._root = f"/repos/{urllib.parse.quote(self.owner)}/{urllib.parse.quote(self.name)}/pulls"
 
     def find(self, branch: str) -> str | None:
-        # Sample: Branch agencution/pay-101 has one PR. Return its URL.
+        # Sample: Branch agencution/pay-101 has a closed PR and an open PR. Return the URL of the open one.
         query = urllib.parse.urlencode({"head": f"{self.owner}:{branch}", "state": "all"})
         found = self._api.call("GET", f"{self._root}?{query}")
+        found.sort(key=lambda pull: pull.get("state") != "open")
         return str(found[0]["html_url"]) if found else None
 
     def create(self, branch: str, base: str, title: str, body: str) -> str:

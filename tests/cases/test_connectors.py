@@ -78,12 +78,15 @@ class TestConnectors:
         assert len(state["comments"]) == 1 and state["moves"] == 1 and state["done"]
 
     def test_github_pull(self, server):
-        # Sample: Create a PR for agencution/pay-101. Find it by its branch. Another branch gives None.
-        url, _ = server
+        # Sample: Create a PR for agencution/pay-101. Find it by its branch. Another branch gives None. An open PR comes before a closed one.
+        url, state = server
         pulls = GitHubPulls("acme/pay", "token", url)
         assert pulls.find("agencution/pay-101") is None
         made = pulls.create("agencution/pay-101", "main", "PAY-101", "Text")
         assert pulls.find("agencution/pay-101") == made and pulls.find("other") is None
+        state["pulls"][0]["state"] = "closed"
+        state["pulls"].append({**state["pulls"][0], "state": "open", "html_url": "https://github.example/open"})
+        assert pulls.find("agencution/pay-101") == "https://github.example/open"
 
     def test_token_stays(self, server):
         # Sample: Refuse plain http to another host. Do not follow a redirect. The error does not show the token.

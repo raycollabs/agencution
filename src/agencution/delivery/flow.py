@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import tempfile
 from collections.abc import Callable
@@ -53,7 +54,7 @@ class DeliveryFlow:
 
     def _box(
         self, ticket: Ticket, kind: str, key: str, commit: str, spec: BoxSpec,
-        parent: Execution | None, findings: list[Finding],
+        parent: Execution | None, findings: list[Finding], args_digest: str | None = None,
     ) -> Execution:
         # Sample: Run test box 1 again after a crash. Return the stored box and start no second one.
         with tempfile.TemporaryDirectory(dir=self.controller.staging) as name:
@@ -70,6 +71,7 @@ class DeliveryFlow:
                 actor=Actor("delivery-flow"), workflow_id=self.workflow(ticket.id),
                 parent_id=parent.id if parent else None,
                 request_key=f"{self.workflow(ticket.id)}:{key}", code_version=commit,
+                args_digest=args_digest,
             )
         self.controller.run(row)
         return self.controller.get(self.tenant, row.id)
@@ -98,13 +100,34 @@ class DeliveryFlow:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(self.controller.artifacts.get(self.tenant, item.digest))
 
+    def _keep(self, ticket: Ticket) -> str:
+        # Sample: Store the text of PAY-101 as a file. Return its SHA-256.
+        data = json.dumps(asdict(ticket), sort_keys=True).encode()
+        digest = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory(dir=self.controller.staging) as name:
+            path = Path(name) / "ticket.json"
+            path.write_bytes(data)
+            self.controller.artifacts.put(self.tenant, path, digest)
+        return digest
+
+    def _ticket(self, first: Execution | None, ticket_id: str) -> tuple[Ticket, str | None]:
+        # Sample: A person edits PAY-101 after its triage. Return the text that the triage box read.
+        if first is None:
+            ticket = self.tickets.read(ticket_id)
+            return ticket, self._keep(ticket)
+        event = self.store.one("execution_event", self.tenant, execution_id=first.id, seq=1)
+        if event is None or event.args_digest is None:
+            return self.tickets.read(ticket_id), None
+        held = json.loads(self.controller.artifacts.get(self.tenant, event.args_digest))
+        return Ticket(**held), event.args_digest
+
     def advance(self, ticket_id: str) -> Stage:
         # Sample: Run PAY-101 to an open PR. Return WAITING_REVIEW. Approve it. Run again. Return MERGED.
-        ticket = self.tickets.read(ticket_id)
         first = self.store.one("execution", self.tenant, workflow_id=self.workflow(ticket_id),
                                kind="delivery.triage")
+        ticket, kept = self._ticket(first, ticket_id)
         base = first.code_version if first else self.repository.head()
-        parent = self._box(ticket, "delivery.triage", "triage", base, self.triage, None, [])
+        parent = self._box(ticket, "delivery.triage", "triage", base, self.triage, None, [], kept)
         if parent.state != "DESTROYED":
             return Stage(self._waiting(parent), reason=f"triage {parent.state} {parent.reason_code}")
         known = self._findings(parent)
@@ -146,7 +169,9 @@ class DeliveryFlow:
     ) -> Stage:
         # Sample: The PR reply is lost. Find the PR by its branch. Create no second one.
         branch = "agencution/" + ticket.id.lower()
-        self.repository.set_branch(branch, commit)
+        done = self.repository.contains(commit)
+        if not done and not self.repository.set_branch(branch, commit):
+            return Stage("BRANCH_CHANGED", commit, reason=f"Another commit is on {branch}")
         pull = self.pulls.find(branch)
         if pull is None:
             text = result.statement.replace("`", "'")
@@ -154,8 +179,7 @@ class DeliveryFlow:
             pull = self.pulls.create(branch, self.repository.main, f"{ticket.id}: {ticket.title}", body)
         if low_risk and result.status == "PROPOSED":
             self._review(result, self.controller.policy.name, "Low-risk change")
-        held = self.store.one("review", self.tenant, finding_id=result.id, decision="ACCEPTED")
-        if held is None:
+        if not self._accepted(result):
             return Stage("WAITING_REVIEW", commit, pull)
         for _ in range(3):
             if self.repository.contains(commit):
@@ -171,9 +195,19 @@ class DeliveryFlow:
             proof = self._result(check, merged)
             if proof is None or proof.data.get("passed") is not True:
                 return Stage("MERGE_TEST_FAILED", merged, pull)
+            if (both := self._both_changed(main, commit)) and not self._accepted(proof):
+                return Stage("WAITING_REVIEW", merged, pull, "Main also changed: " + ", ".join(both)[:500])
             if self.repository.advance_main(merged, main):
                 return self._close(ticket, commit, pull)
         return Stage("WAITING", commit, pull, "The main branch moves too fast")
+
+    def _accepted(self, result: Finding) -> bool:
+        return self.store.one("review", self.tenant, finding_id=result.id, decision="ACCEPTED") is not None
+
+    def _both_changed(self, main: str, commit: str) -> list[str]:
+        # Sample: The fix and a newer main both change refund.py. Return refund.py.
+        base = self.repository.base(main, commit)
+        return sorted(self.repository.changed(base, main) & self.repository.changed(base, commit))
 
     def _close(self, ticket: Ticket, commit: str, pull: str) -> Stage:
         key = canonical_digest([ticket.id, commit])

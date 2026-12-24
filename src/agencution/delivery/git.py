@@ -3,7 +3,8 @@ from __future__ import annotations
 import os
 import subprocess
 import tempfile
-from pathlib import Path, PurePosixPath
+import unicodedata
+from pathlib import Path
 from typing import Protocol
 
 WHO = {
@@ -11,6 +12,11 @@ WHO = {
     "GIT_COMMITTER_NAME": "agencution", "GIT_COMMITTER_EMAIL": "agencution@localhost",
     "GIT_AUTHOR_DATE": "2000-01-01T00:00:00Z", "GIT_COMMITTER_DATE": "2000-01-01T00:00:00Z",
 }
+REDIRECTS = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+})
+DELETED = "deleted.txt"
 
 
 class PullRequestPort(Protocol):
@@ -23,16 +29,22 @@ class GitError(RuntimeError):
     pass
 
 
+def _fold(name: str) -> str:
+    # Sample: Read .GitHub/CI.yml. Return .github/ci.yml.
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 class GitRepository:
     def __init__(self, path: str | Path, main: str = "main", remote: str | None = None) -> None:
         # Sample: Open a bare repository with branch main. With remote origin, read and push that remote.
         self.path, self.main, self.remote = Path(path).resolve(), main, remote
 
     def _git(self, *args: str, data: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
+        held = {k: v for k, v in os.environ.items() if k not in REDIRECTS}
         done = subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null", "-C", str(self.path), *args],  # noqa: S607
             input=data, capture_output=True, timeout=60, check=False,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", **WHO, **(env or {})},
+            env={**held, "GIT_TERMINAL_PROMPT": "0", **WHO, **(env or {})},
         )
         if done.returncode:
             raise GitError(done.stderr.decode(errors="replace").strip()[-300:] or args[0])
@@ -55,7 +67,7 @@ class GitRepository:
             name = os.fsdecode(raw)
             if kind != b"blob" or mode == b"120000":
                 raise GitError("The commit has a link or a special file")
-            if any(p in ("..", ".git") or set(p) & set('\\:') for p in name.split("/")):
+            if any(p == ".." or p.casefold() == ".git" or set(p) & set('\\:') for p in name.split("/")):
                 raise GitError("The commit has an unsafe path")
             items.append((name, mode, blob))
         data = self._git("cat-file", "--batch", data=b"".join(i[2] + b"\n" for i in items))
@@ -73,26 +85,42 @@ class GitRepository:
             path.chmod(0o755 if mode == b"100755" else 0o644)
             place = start + size + 1
 
+    def changed(self, old: str, new: str) -> set[str]:
+        # Sample: C-2 changes refund.py and deletes old.py. Return both names.
+        raw = self._git("diff-tree", "-r", "-z", "--no-renames", "--name-only", old, new)
+        return {os.fsdecode(name) for name in raw.split(b"\0") if name}
+
+    def base(self, one: str, two: str) -> str:
+        return self._git("merge-base", one, two).decode().strip()
+
+    @staticmethod
+    def _deleted(path: Path) -> list[str]:
+        # Sample: Read "old.py" and an empty line. Return old.py. A NUL byte or ../x raises GitError.
+        names = [n for n in path.read_bytes().decode("utf-8", "replace").splitlines() if n]
+        for name in names:
+            if not name.isprintable() or {"", ".", ".."} & set(name.split("/")):
+                raise GitError("The list of deleted files has an unsafe path")
+        return names
+
     def commit(self, base: str, change: Path, protected: tuple[str, ...], message: str) -> str:
-        # Sample: Put change/refund.py on commit C-1. Repeat it. Return the same commit ID.
+        # Sample: Put change/refund.py on commit C-1. Repeat it. Return the same commit ID. A script keeps mode 755.
+        scripts = {
+            os.fsdecode(line.partition(b"\t")[2])
+            for line in self._git("ls-tree", "-r", "-z", base).split(b"\0")
+            if line.startswith(b"100755 ")
+        }
         with tempfile.TemporaryDirectory() as folder:
             env = {"GIT_INDEX_FILE": str(Path(folder) / "index")}
             self._git("read-tree", base, env=env)
-            lines, paths = [], []
+            lines = []
             for path in sorted(p for p in change.rglob("*") if p.is_file()):
                 name = path.relative_to(change).as_posix()
-                if name == "deleted.txt":
-                    for gone in path.read_text(encoding="utf-8").splitlines():
-                        paths.append(gone)
-                        lines.append(f"0 {'0' * 40}\t{gone}")
+                if name == DELETED:
+                    lines += [f"0 {'0' * 40}\t{gone}" for gone in self._deleted(path)]
                     continue
-                paths.append(name)
                 blob = self._git("hash-object", "-w", "--stdin", data=path.read_bytes())
-                lines.append(f"100644 {blob.decode().strip()}\t{name}")
-            for name in paths:
-                parts = PurePosixPath(name).parts
-                if ".." in parts or any(name == p or name.startswith(p.rstrip("/") + "/") for p in protected):
-                    raise GitError("The change touches a protected path: " + name)
+                mode = "100755" if name in scripts else "100644"
+                lines.append(f"{mode} {blob.decode().strip()}\t{name}")
             if not lines:
                 raise GitError("The change is empty")
             text = "".join(line + "\0" for line in lines).encode()
@@ -100,6 +128,10 @@ class GitRepository:
             tree = self._git("write-tree", env=env).decode().strip()
         if tree == self._git("rev-parse", base + "^{tree}").decode().strip():
             raise GitError("The change has no effect")
+        guarded = [_fold(p.rstrip("/")) for p in protected]
+        for name in sorted(self.changed(base, tree)):
+            if any((_fold(name) + "/").startswith(p + "/") for p in guarded):
+                raise GitError("The change touches a protected path: " + name)
         return self._git("commit-tree", tree, "-p", base, "-m", message).decode().strip()
 
     def merge(self, main: str, commit: str, message: str) -> str:
@@ -107,11 +139,30 @@ class GitRepository:
         tree = self._git("merge-tree", "--write-tree", main, commit).decode().splitlines()[0]
         return self._git("commit-tree", tree, "-p", main, "-p", commit, "-m", message).decode().strip()
 
-    def set_branch(self, branch: str, commit: str) -> None:
-        # Sample: Set agencution/pay-101 to C-2. With a remote, push the branch there.
-        self._git("update-ref", f"refs/heads/{branch}", commit)
+    def _tip(self, name: str) -> str:
+        # Sample: The branch is absent. Return an empty text.
         if self.remote:
-            self._git("push", "--quiet", self.remote, f"+{commit}:refs/heads/{branch}")
+            return self._git("ls-remote", self.remote, name).decode().partition("\t")[0]
+        return self._git("for-each-ref", "--format=%(objectname)", name).decode().strip()
+
+    def set_branch(self, branch: str, commit: str) -> bool:
+        # Sample: Set agencution/pay-101 to C-2. A person added C-3 there. Return False and keep C-3.
+        name = f"refs/heads/{branch}"
+        tip = self._tip(name)
+        if not tip:
+            try:
+                if self.remote:
+                    self._git("push", "--quiet", f"--force-with-lease={name}:", self.remote, f"{commit}:{name}")
+                else:
+                    self._git("update-ref", name, commit, "0" * 40)
+            except GitError:
+                if not (tip := self._tip(name)):
+                    raise
+        if tip not in ("", commit):
+            return False
+        if self.remote:
+            self._git("update-ref", name, commit)
+        return True
 
     def advance_main(self, commit: str, expected: str) -> bool:
         # Sample: Main moved from C-1 to C-9. Advance from C-1. Return False and keep C-9.
@@ -129,5 +180,4 @@ class GitRepository:
 
     def contains(self, commit: str) -> bool:
         # Sample: Main holds C-2. Return True.
-        common = self._git("merge-base", commit, self.head()).decode().strip()
-        return common == commit
+        return self.base(commit, self.head()) == commit

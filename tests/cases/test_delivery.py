@@ -56,10 +56,10 @@ save("METRIC", "Tests passed" if ok else "Tests failed", (out / "test.log").read
 
 class Tickets:
     def __init__(self):
-        self.closed = {}
+        self.closed, self.text = {}, "A retry of PAY-101 posts two refunds."
 
     def read(self, ticket_id):
-        return Ticket(ticket_id, "Refund posts twice", "A retry of PAY-101 posts two refunds.")
+        return Ticket(ticket_id, "Refund posts twice", self.text)
 
     def close(self, ticket_id, key, text):
         self.closed[key] = text
@@ -84,7 +84,7 @@ def push(repo, name, text):
     # Sample: Another person adds a file to main.
     change = repo.path.parent / ("push-" + name.replace("/", "-"))
     (change / name).parent.mkdir(parents=True)
-    (change / name).write_text(text)
+    (change / name).write_text(text, newline="\n")
     commit = repo.commit(repo.head(), change, (), "Add " + name)
     assert repo.advance_main(commit, repo.head())
 
@@ -93,7 +93,7 @@ def push(repo, name, text):
 def flow(build, tmp_path):
     seed, bare = tmp_path / "seed", tmp_path / "repo.git"
     (seed / "tests").mkdir(parents=True)
-    (seed / "refund.py").write_text(BUG)
+    (seed / "refund.py").write_text(BUG, newline="\n")
     (seed / "tests/__init__.py").write_text("")
     git = ["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-C", str(seed)]
     for args in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-qm", "Start"]):
@@ -186,7 +186,6 @@ class TestDelivery:
         flow.protected = ("tests",)
         assert flow.advance("PAY-101").state == "FIX_LIMIT" and "test" not in kinds(flow)
 
-
     def test_change_cannot_hide_a_test(self, flow, tmp_path):
         # Sample: A fix marks tests/test_a.py with export-ignore. Export the commit. Check that the test file is there.
         repo, change, target = flow.repository, tmp_path / "change", tmp_path / "target"
@@ -206,3 +205,34 @@ class TestDelivery:
         assert flow.advance("PAY-101").state == "WAITING_REVIEW"
         before, inside, after = texts[0].split("```")
         assert "@everyone" in inside and "@everyone" not in before + after
+
+    def test_ticket_edit(self, flow):
+        # Sample: A person edits PAY-101 after the test and after the approval. Check WAITING_REVIEW, then MERGED, and no new triage box.
+        stage = flow.advance("PAY-101")
+        flow.tickets.text = "A retry of PAY-101 posts two refunds. See PAY-99."
+        assert flow.advance("PAY-101") == stage
+        flow.approve("PAY-101", stage.commit, PRIYA, "Good")
+        flow.tickets.text = "Other"
+        assert flow.advance("PAY-101").state == "MERGED" and kinds(flow).count("triage") == 1
+
+    def test_person_changes_the_branch(self, flow, tmp_path):
+        # Sample: A person adds a commit to the PR branch. Check BRANCH_CHANGED, no merge, and the commit of the person.
+        stage, repo = flow.advance("PAY-101"), flow.repository
+        flow.approve("PAY-101", stage.commit, PRIYA, "Good")
+        (tmp_path / "more").mkdir()
+        (tmp_path / "more/notes.txt").write_text("New")
+        theirs, main = repo.commit(stage.commit, tmp_path / "more", (), "More"), repo.head()
+        subprocess.run(["git", "-C", str(repo.path), "update-ref", "refs/heads/agencution/pay-101", theirs], check=True)
+        assert flow.advance("PAY-101").state == "BRANCH_CHANGED"
+        assert repo.head("agencution/pay-101") == theirs and repo.head() == main
+
+    def test_second_approval(self, flow):
+        # Sample: After approval main changes another part of refund.py. Check a second review of the merged commit, then MERGED.
+        stage, repo = flow.advance("PAY-101"), flow.repository
+        flow.approve("PAY-101", stage.commit, PRIYA, "Good")
+        push(repo, "refund.py", "# Refunds\n\n\n" + BUG)
+        main, again = repo.head(), flow.advance("PAY-101")
+        assert again.state == "WAITING_REVIEW" and again.commit != stage.commit and "refund.py" in again.reason
+        assert repo.head() == main and flow.advance("PAY-101") == again
+        flow.approve("PAY-101", again.commit, PRIYA, "The merged file is correct")
+        assert flow.advance("PAY-101").state == "MERGED" and repo.head() == again.commit
