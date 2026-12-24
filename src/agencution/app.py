@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import secrets
 import sys
 import threading
 import tomllib
@@ -12,6 +14,28 @@ from typing import IO, Any
 from agencution.boxes import Actor, BoxSpec, Controller, DockerRuntime, FolderArtifacts, Policy
 from agencution.dashboard import Dashboard, User
 from agencution.stores import copy_store, open_store
+
+
+def users_path(config: Path, data: dict[str, Any]) -> Path:
+    return config.resolve().parent / str(data.get("users_file", "work/users.json"))
+
+
+def read_users(path: Path) -> list[dict[str, Any]]:
+    # Sample: The file is absent. Return an empty list.
+    return list(json.loads(path.read_text(encoding="utf-8"))) if path.is_file() else []
+
+
+def add_user(config: Path, name: str, roles: list[str]) -> str:
+    # Sample: Add priya two times. Keep one user. Return a new token. Store its SHA-256 only.
+    with config.open("rb") as handle:
+        path = users_path(config, tomllib.load(handle))
+    token = secrets.token_urlsafe(32)
+    row = {"id": name, "token_sha256": hashlib.sha256(token.encode()).hexdigest(), "roles": roles}
+    users = [u for u in read_users(path) if u["id"] != name]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps([*users, row], indent=1), encoding="utf-8")
+    path.chmod(0o600)
+    return token
 
 
 class App:
@@ -49,7 +73,7 @@ class App:
         self.users = [
             User(u["id"], u["token_sha256"], frozenset(u.get("tenants", [self.tenant])),
                  frozenset(u.get("roles", ())))
-            for u in data.get("users", ())
+            for u in [*data.get("users", ()), *read_users(users_path(path, data))]
         ]
 
     def request(self, template: str, source: str, goal: str, key: str | None, actor: str) -> dict[str, Any]:
@@ -74,12 +98,14 @@ class App:
 
     def search(self, text: str, limit: int = 10) -> list[dict[str, Any]]:
         # Sample: Search "refund". Return findings with score and sources.
-        store = self.controller.store
-        return [
-            {"score": hit.score, "finding": asdict(hit.finding),
-             "evidence": [asdict(e) for e in store.rows("evidence", self.tenant, finding_id=hit.finding.id)]}
-            for hit in store.search(self.tenant, text, limit=limit)
-        ]
+        store, found = self.controller.store, []
+        for hit in store.search(self.tenant, text, limit=limit):
+            sources = []
+            for item in store.rows("evidence", self.tenant, finding_id=hit.finding.id):
+                held = store.one("artifact", self.tenant, id=item.artifact_id) if item.artifact_id else None
+                sources.append({**asdict(item), "file": held.path if held else None})
+            found.append({"score": hit.score, "finding": asdict(hit.finding), "evidence": sources})
+        return found
 
     def work(self, stop: threading.Event) -> None:
         # Sample: Recover old boxes. Then run approved boxes until the stop signal.
@@ -166,6 +192,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--key")
     find = commands.add_parser("search")
     find.add_argument("text")
+    user = commands.add_parser("user", help="Add a dashboard user and print the token one time")
+    user.add_argument("name")
+    user.add_argument("--role", action="append", choices=["operator", "restricted", "viewer"])
     serve = commands.add_parser("serve")
     serve.add_argument("--port", type=int, default=8470)
     serve.add_argument("--mcp", action="store_true")
@@ -180,6 +209,9 @@ def main(argv: list[str] | None = None) -> int:
         finally:
             left.close()
             right.close()
+        return 0
+    if args.command == "user":
+        print(add_user(args.config, args.name, args.role or ["operator"]))
         return 0
     app = App(args.config)
     try:

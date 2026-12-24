@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import secrets
 import subprocess
@@ -49,6 +50,24 @@ class TestCommandLine:
         store = open_store(target)
         assert [f.id for f in store.rows("finding", "oil")] == held["findings"]
         store.close()
+
+
+    def test_user_and_source(self, config, tmp_path, capsys):
+        # Sample: Add operator priya two times. Check one user, the hash of the last token only, and the source file name in a search.
+        for _ in range(2):
+            assert main(["--config", str(config), "user", "priya"]) == 0
+            token = capsys.readouterr().out.strip()
+        text = (tmp_path / "work/users.json").read_text()
+        users = json.loads(text)
+        assert len(users) == 1 and token not in text and users[0]["roles"] == ["operator"]
+        assert users[0]["token_sha256"] == hashlib.sha256(token.encode()).hexdigest()
+        config.write_text(config.read_text().replace("'statement':'Two rows'", "'statement':'Two rows','evidence':[{'file':'log.txt','locator':{'line':3}}]")
+                          .replace("import json;", "import json; open('/out/log.txt','w').write('x');"))
+        assert main(["--config", str(config), "run", "check", "march", "--goal", "Check"]) == 0
+        capsys.readouterr()
+        main(["--config", str(config), "search", "refund"])
+        source = json.loads(capsys.readouterr().out)[0]["evidence"][0]
+        assert (source["file"], source["locator"]) == ("log.txt", {"line": 3})
 
 
 class TestMcp:

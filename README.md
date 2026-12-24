@@ -26,7 +26,14 @@ You need Python 3.11 or later, and Docker with Linux containers.
 
 The first command prints the state `DESTROYED` and the finding IDs. The box is gone, and its findings are in `work/agencution.db`.
 
-To run the worker and the dashboard, use `agencution serve`. To give an agent three MCP tools, use `agencution serve --mcp`. No MCP tool can approve a box.
+Each search result shows its source file and line. To accept or refuse a finding, add a user and start the dashboard:
+
+    agencution user priya
+    agencution serve
+
+The first command prints a sign-in token one time. Open the address that the second command prints, and sign in with the token. The dashboard reads the users at its start.
+
+To give an agent three MCP tools, use `agencution serve --mcp`. No MCP tool can approve a box.
 
 ## What a box writes
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import json
 import secrets
 import threading
 import time
@@ -139,9 +140,17 @@ class Dashboard:
                 ">Extend<", ">Add 60 s<"))
         page.append("<h2>Findings</h2><table>")
         restricted = "restricted" in session.user.roles
+        held = self.store.rows("artifact", tenant, execution_id=item, limit=10_000)
+        files = {a.id: a.path for a in held}
         for f in self.store.rows("finding", tenant, execution_id=item):
             hide = f.sensitivity == "RESTRICTED" and not restricted
-            text = "Restricted finding" if hide else f"<b>{escape(f.title)}</b><br>{escape(f.statement)}"
+            text = "Restricted finding" if hide else (
+                f"<b>{escape(f.title)}</b><br>{escape(f.statement)}" + "".join(
+                    f"<br>Source: {escape(str(v.reference or files.get(v.artifact_id)))} "
+                    f"{escape(json.dumps(v.locator) if v.locator else '')}"
+                    for v in self.store.rows("evidence", tenant, finding_id=f.id)
+                )
+            )
             page.append(f"<tr><td>{escape(f.kind)}<td class=state>{escape(f.status)}<td>{text}<td>")
             if operator and f.status == "PROPOSED" and not hide:
                 page.append(self._form(session, tenant, f.id, "accept", f.digest))
@@ -149,7 +158,7 @@ class Dashboard:
         page.append("</table><h2>Files</h2><table>")
         page += [
             f"<tr><td>{escape(a.path)}<td>{a.size_bytes}<td>{a.digest}"
-            for a in self.store.rows("artifact", tenant, execution_id=item)
+            for a in held
         ]
         page.append("</table><h2>Receipts</h2><table>")
         page += [
