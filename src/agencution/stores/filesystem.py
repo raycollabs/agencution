@@ -38,22 +38,29 @@ def _decode(item: dict[str, Any]) -> Operation:
 
 
 class FilesystemStore(SqliteStore):
-    def __init__(self, root: str | Path) -> None:
+    def __init__(self, root: str | Path, *, readonly: bool = False) -> None:
         # Sample: Open a folder with 3 commit files and 1 temporary file. Load the 3 commits.
+        # Sample: Controller 1 holds the folder. Open it with readonly. Read the 3 commits. A write is refused.
         super(SqliteStore, self).__init__()
         self.root = Path(root).resolve()
         self.commits = self.root / "commits"
-        self.commits.mkdir(parents=True, exist_ok=True)
-        self.guard = FolderLock(self.root / "store.lock")
+        self.readonly, self.guard = readonly, None
+        if readonly:
+            if not self.commits.is_dir():
+                raise StoreUnavailableError("The store has no data yet")
+        else:
+            self.commits.mkdir(parents=True, exist_ok=True)
+            self.guard = FolderLock(self.root / "store.lock")
         try:
             self._load()
         except BaseException:
-            self.guard.release()
+            if self.guard:
+                self.guard.release()
             raise
 
     def _load(self) -> None:
         # Sample: Change one letter in commit 2. Raise StoreUnavailableError that names the file.
-        for old in self.commits.glob("*.tmp"):
+        for old in () if self.readonly else self.commits.glob("*.tmp"):
             old.unlink()
         self.db = sqlite3.connect(":memory:", isolation_level=None, check_same_thread=False)
         self.db.execute("PRAGMA foreign_keys = ON")
@@ -80,6 +87,12 @@ class FilesystemStore(SqliteStore):
 
     def _commit(self, operations: Sequence[Operation]) -> None:
         # Sample: Commit 5 findings as 00000004.json. Stop before the rename. Check no new commit.
+        # Sample: Commit a new lease time only. Keep it in memory and add no file.
+        if self.readonly:
+            raise StoreUnavailableError("The store is open for reading only")
+        if all(isinstance(o, Update) and set(o.changes) == {"lease_until"} for o in operations):
+            self.db.execute("COMMIT")
+            return
         body: dict[str, Any] = {
             "sequence": self.sequence + 1,
             "previous": self.previous,

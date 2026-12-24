@@ -65,6 +65,25 @@ command = ["python", "-c", "import time; time.sleep(4); {GOOD}"]
                 app.controller.store.close()
         assert result == ["DESTROYED"] and oil.runtime.names() == []
 
+    def test_two_cleanups_at_once(self, build, source):
+        # Sample: Four cleanups destroy one box at the same time, for 3 boxes. Check no error and no box.
+        c, errors = build(), []
+        for n in range(3):
+            name = c.runtime.start("oil", f"E-{n}", BoxSpec(image=IMAGE, command=("true",)), source)
+            gate = threading.Barrier(4)
+
+            def destroy(name=name, gate=gate):
+                gate.wait()
+                try:
+                    c.runtime.destroy(name)
+                except Exception as error:
+                    errors.append(error)
+
+            workers = [threading.Thread(target=destroy) for _ in range(4)]
+            [w.start() for w in workers]
+            [w.join() for w in workers]
+        assert errors == [] and c.runtime.names() == []
+
     def test_box_that_starts_during_cleanup(self, build, source, monkeypatch):
         # Sample: Controller 2 starts E-1 while controller 1 cleans. Check that E-1 still runs.
         one = build()
@@ -202,3 +221,29 @@ class TestFailedStart:
             image="absent:1" if part == "box" else IMAGE, command=("true",), allow_hosts=("a.example:443",)))
         assert c.run(row) == "FAILED" and c.runtime.names() == []
         assert c.get("oil", row.id).reason_code == "START_FAILED"
+
+
+class TestFreeSlot:
+    def test_new_box_starts_at_once(self, build, source, monkeypatch):
+        # Sample: Box E-1 runs until E-2 ends. Request E-2 during E-1. Check that both end. Check one cleanup during the work.
+        c, seen, result = build(), [], {}
+        one = ask(c, source, "import time; time.sleep(25); " + GOOD)
+        real = c.recover
+        monkeypatch.setattr(c, "recover", lambda: (seen.append(1), real())[1])
+        worker = threading.Thread(target=lambda: result.update(c.run_all(2, recover_seconds=1)))
+        worker.start()
+        wait_for(lambda: c.get("oil", one.id).state == "RUNNING")
+        two = ask(c, source, "pass; " + GOOD)
+        wait_for(lambda: c.get("oil", two.id).state == "DESTROYED")
+        assert c.get("oil", one.id).state == "RUNNING"
+        wait_for(lambda: seen)
+        c.stop("oil", one.id, Actor("priya", frozenset({"operator"}), person=True), "Enough")
+        worker.join(30)
+        assert result == {one.id: "CANCELLED", two.id: "DESTROYED"}
+
+    def test_stop_signal(self, build, source):
+        # Sample: Two boxes wait. The stop signal is set. Check that no box starts.
+        c, stop = build(), threading.Event()
+        ask(c, source)
+        stop.set()
+        assert c.run_all(2, stop) == {}

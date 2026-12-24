@@ -34,6 +34,7 @@
 - Agencution uses the Git settings of its host. Do not let untrusted persons change them. Also use the branch rules of your Git server.
 - `deleted.txt` in the change folder lists the files to delete. It is a reserved name.
 - The flow keeps the ticket text of the first run. A later edit of the ticket has no effect on that run. The text is a file in the artifact folder, and `args_digest` of the first event refers to it. Keep that file.
+- If a box does not start, or its controller stops, the flow returns `WAITING`. A later `advance` starts a new box after 30 seconds. The wait doubles each time. After 5 attempts, the flow returns `FAILED`. To continue, set a larger `max_starts`.
 - If a person adds a commit to the pull request branch, the flow stops with `BRANCH_CHANGED`. It does not overwrite the commit.
 - If the main branch and the change both change one file, the merged commit needs a second approval.
 - A user without the role `restricted` sees no file names and no notes of a box that has a restricted finding.

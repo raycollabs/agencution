@@ -33,6 +33,12 @@ Each search result shows its source file and line. To accept or refuse a finding
 
 The first command prints a sign-in token one time. Open the address that the second command prints, and sign in with the token. The dashboard reads the users at its start.
 
+`agencution search` also works while the dashboard runs. With SQLite or files, stop the dashboard before `agencution run`.
+
+To use PostgreSQL, set `store = "postgresql://USER@HOST/DATABASE"` in `agencution.toml`. Then create the tables one time:
+
+    agencution setup
+
 To give an agent three MCP tools, use `agencution serve --mcp`. No MCP tool can approve a box.
 
 ## What a box writes

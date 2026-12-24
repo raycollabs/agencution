@@ -93,3 +93,20 @@ class E1ContractTests:
             )
         )
         assert dec.action is TurnAction.STOP_BUDGET
+
+    def test_limits_have_effect(self) -> None:
+        # Sample: Set max_turns 3 and max_tool_calls 3, with large remaining values. Check a stop at turn 4 and at tool call 4.
+        def turn(state, seq, tools=(), **limits):
+            return decide(TurnInput("R-1", seq, "work", state, TurnLimits(max_stall_turns=99, **limits),
+                                    "2026-12-24T12:00:00Z", requested_tools=tools))
+
+        state = TurnState("R-1", remaining_turns=50, remaining_tool_calls=50)
+        for seq in (1, 2, 3):
+            last = turn(state, seq, max_turns=3)
+            assert last.action is TurnAction.CONTINUE
+            state = last.next_state
+        assert turn(state, 4, max_turns=3).reason_code == "TURN_BUDGET_EXHAUSTED"
+        first = turn(state, 4, ("a", "b"), max_tool_calls=3)
+        assert first.action is TurnAction.REQUEST_TOOLS
+        assert turn(first.next_state, 5, ("a", "b"), max_tool_calls=3).reason_code == "TOOL_BUDGET_EXHAUSTED"
+        assert turn(first.next_state, 5, ("a",), max_tool_calls=3).action is TurnAction.REQUEST_TOOLS

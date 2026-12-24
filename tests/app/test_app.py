@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import secrets
 import subprocess
@@ -9,7 +10,7 @@ import time
 
 import pytest
 
-from agencution.app import main
+from agencution.app import App, main, serve_mcp
 from agencution.stores import open_store
 
 CODE = "import json; json.dump({'findings':[{'kind':'RISK','title':'Refund risk','statement':'Two rows'}]},open('/out/manifest.json','w'))"
@@ -69,8 +70,57 @@ class TestCommandLine:
         source = json.loads(capsys.readouterr().out)[0]["evidence"][0]
         assert (source["file"], source["locator"]) == ("log.txt", {"line": 3})
 
+    def test_search_during_serve(self, config, capfd):
+        # Sample: The dashboard runs. Search "refund" in another terminal. Check the finding. A run gives one clear line.
+        assert main(["--config", str(config), "run", "check", "march", "--goal", "Check"]) == 0
+        app = App(config)
+        capfd.readouterr()
+        try:
+            assert main(["--config", str(config), "search", "refund"]) == 0
+            assert json.loads(capfd.readouterr().out)[0]["finding"]["title"] == "Refund risk"
+            assert main(["--config", str(config), "run", "check", "march", "--goal", "Check"]) == 2
+            assert "agencution serve" in capfd.readouterr().err
+        finally:
+            app.controller.store.close()
+
+    def test_new_postgres_database(self, config, postgres_url, capfd):
+        # Sample: The database is new. A run says "agencution setup". Run setup two times. Check DESTROYED.
+        import psycopg
+
+        name = "a_" + secrets.token_hex(6)
+        with psycopg.connect(postgres_url + "postgres", autocommit=True) as admin:
+            admin.execute(f"CREATE DATABASE {name}")
+        config.write_text(config.read_text().replace("sqlite:work/agencution.db", postgres_url + name))
+        run = ["--config", str(config), "run", "check", "march", "--goal", "Check"]
+        assert main(run) == 2 and "agencution setup" in capfd.readouterr().err
+        assert main(["--config", str(config), "setup"]) == main(["--config", str(config), "setup"]) == 0
+        capfd.readouterr()
+        assert main(run) == 0 and json.loads(capfd.readouterr().out)["state"] == "DESTROYED"
+
+    @pytest.mark.parametrize(("args", "text"), [
+        (["run", "absent", "march", "--goal", "x"], "template"), (["run", "check", "../x", "--goal", "x"], "input folder"),
+        (["search", "?"], "words"), (["--config", "absent.toml", "search", "x"], "absent.toml")])
+    def test_clear_error(self, config, capfd, args, text):
+        # Sample: Run a template that is absent. Check code 2 and one line of text.
+        main(["--config", str(config), "setup"])
+        capfd.readouterr()
+        assert main(["--config", str(config), *args]) == 2
+        error = capfd.readouterr().err
+        assert text in error and len(error.strip().splitlines()) == 1
+
 
 class TestMcp:
+    @pytest.mark.parametrize("line", [
+        '{"id": 1, "method": "initialize", "params": [1]}', '{"id": 1, "method": "tools/call", "params": "x"}',
+        '{"id": 1, "method": "tools/call", "params": {"name": [], "arguments": [1]}}', "[" * 200_000, "{"],
+        ids=["list", "text", "wrong-name", "nested", "cut"])
+    def test_damaged_message(self, line):
+        # Sample: Send params as a list. Check one error. Then send ping. Check its answer.
+        target = io.StringIO()
+        serve_mcp(None, io.StringIO(line + '\n{"id": 2, "method": "ping"}\n'), target)
+        first, second = map(json.loads, target.getvalue().splitlines())
+        assert ("error" in first or first["result"]["isError"]) and second["result"] == {}
+
     def test_agent_requests_box(self, config):
         # Sample: An agent lists 3 tools, requests check and reads its finding. It cannot approve or leave the input folder.
         process = subprocess.Popen(

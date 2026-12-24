@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agencution.boxes import ActionDeniedError, Actor, BoxSpec
+from agencution.boxes import ActionDeniedError, Actor, BoxSpec, RuntimeUnavailableError
 from agencution.delivery import DeliveryFlow, GitRepository, Ticket
 from agencution.delivery.git import GitError
 from agencution.stores import StoreConflictError
@@ -251,3 +251,37 @@ class TestDelivery:
         with pytest.raises(GitError):
             flow.advance("PAY-101")
         assert kinds(flow) == ["triage", "fix"]
+
+    @pytest.mark.parametrize("step", ["triage", "fix", "test", "merge"])
+    def test_docker_fails_one_time(self, flow, monkeypatch, step):
+        # Sample: Docker does not start the test box one time. Check WAITING. Call again. Check the normal result and two fix boxes that ran.
+        flow.retry_seconds = 3600
+        real, left = flow.controller.runtime.start, [1]
+        if step == "merge":
+            stage = flow.advance("PAY-101")
+            flow.approve("PAY-101", stage.commit, PRIYA, "Good")
+
+        def start(tenant, item, *rest):
+            kind = flow.controller.get(tenant, item).kind
+            if left and kind == "delivery." + ("test" if step == "merge" else step):
+                left.pop()
+                raise RuntimeUnavailableError("Docker starts again")
+            return real(tenant, item, *rest)
+
+        monkeypatch.setattr(flow.controller.runtime, "start", start)
+        assert flow.advance("PAY-101").state == "WAITING"
+        flow.retry_seconds = 0
+        assert flow.advance("PAY-101").state == ("MERGED" if step == "merge" else "WAITING_REVIEW")
+        done = [r.kind for r in flow.store.rows("execution", "pay", state="DESTROYED")]
+        assert done.count("delivery.fix") == 2 and flow.controller.dead_letters("pay") == []
+
+    def test_docker_always_fails(self, flow, monkeypatch):
+        # Sample: Docker never starts a box. Permit 3 attempts. Call 2 times in the wait time. Check 1 box. End the wait time. Check FAILED and 3 boxes only.
+        flow.max_starts, flow.retry_seconds = 3, 3600
+        monkeypatch.setattr(flow.controller.runtime, "start",
+                            lambda *a: (_ for _ in ()).throw(RuntimeUnavailableError("Docker is off")))
+        assert [flow.advance("PAY-101").state for _ in range(2)] == ["WAITING", "WAITING"]
+        assert len(kinds(flow)) == 1
+        flow.retry_seconds = 0
+        assert [flow.advance("PAY-101").state for _ in range(2)] == ["FAILED", "FAILED"]
+        assert len(kinds(flow)) == 3

@@ -8,6 +8,7 @@ import shutil
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -319,7 +320,8 @@ class Controller:
         except StoreConflictError:
             state = self.get(row.tenant, row.id).state
             if state in ENDED:
-                self._clean(row)
+                with suppress(RuntimeUnavailableError):
+                    self._clean(row)
             return state
         except (StoreUnavailableError, RuntimeUnavailableError):
             return "WAITING"
@@ -486,18 +488,30 @@ class Controller:
         held = self.claim(row.tenant, row.id)
         return self.execute(held) if held else self.get(row.tenant, row.id).state
 
-    def run_all(self, max_active: int = 4) -> dict[str, str]:
+    def run_all(
+        self, max_active: int = 4, stop: threading.Event | None = None,
+        recover_seconds: float | None = None,
+    ) -> dict[str, str]:
         # Sample: Run 200 approved boxes with a limit of 8. Never hold more than 8 boxes.
+        # Sample: Box E-1 needs 1 hour. Request E-2 after 5 minutes. Start E-2 in a free slot at once.
+        checked = time.monotonic()
         result: dict[str, str] = {}
         active: dict[Future[str], str] = {}
         with ThreadPoolExecutor(max_active) as pool:
             while True:
-                while len(active) < max_active and (row := self.claim()) is not None:
+                while (
+                    len(active) < max_active and not (stop and stop.is_set())
+                    and (row := self.claim()) is not None
+                ):
                     active[pool.submit(self.execute, row)] = row.id
                 if not active:
                     return result
-                for item in wait(active, return_when=FIRST_COMPLETED).done:
+                for item in wait(active, timeout=0.5, return_when=FIRST_COMPLETED).done:
                     result[active.pop(item)] = item.result()
+                if recover_seconds is not None and time.monotonic() - checked > recover_seconds:
+                    checked = time.monotonic()
+                    with suppress(StoreUnavailableError, RuntimeUnavailableError):
+                        self.recover()
 
     def continuation(
         self, tenant: str, workflow_id: str, plan_revision: int, input_digest: str

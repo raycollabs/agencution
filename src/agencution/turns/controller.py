@@ -19,6 +19,7 @@ def _advance(
     remaining_tool_calls: int | None = None,
     unresolved_operations: tuple[str, ...] | None = None,
     policy_version: str | None = None,
+    new_tool_calls: int = 0,
 ) -> TurnState:
     return TurnState(
         run_ref=state.run_ref,
@@ -36,6 +37,7 @@ def _advance(
             else unresolved_operations
         ),
         policy_version=state.policy_version if policy_version is None else policy_version,
+        used_tool_calls=state.used_tool_calls + new_tool_calls,
     )
 
 
@@ -92,7 +94,8 @@ def decide(inp: TurnInput) -> TurnDecision:
             approved=False,
         )
 
-    if state.remaining_turns <= 0:
+    # Sample: Set max_turns 12. Turn 12 is permitted. Turn 13 returns STOP_BUDGET.
+    if state.remaining_turns <= 0 or inp.turn_seq > inp.limits.max_turns:
         nxt = _advance(state, turn_seq=inp.turn_seq, policy_version=inp.policy_version)
         return TurnDecision(
             action=TurnAction.STOP_BUDGET,
@@ -102,7 +105,9 @@ def decide(inp: TurnInput) -> TurnDecision:
             approved=False,
         )
 
-    if inp.requested_tools and state.remaining_tool_calls < len(inp.requested_tools):
+    # Sample: Set max_tool_calls 3. After 2 calls, a request for 2 calls returns STOP_BUDGET.
+    free_calls = min(state.remaining_tool_calls, inp.limits.max_tool_calls - state.used_tool_calls)
+    if inp.requested_tools and free_calls < len(inp.requested_tools):
         nxt = _advance(state, turn_seq=inp.turn_seq, policy_version=inp.policy_version)
         return TurnDecision(
             action=TurnAction.STOP_BUDGET,
@@ -221,6 +226,7 @@ def decide(inp: TurnInput) -> TurnDecision:
             stall_count=stalls,
             remaining_turns=rem_turns,
             remaining_tool_calls=state.remaining_tool_calls - len(inp.requested_tools),
+            new_tool_calls=len(inp.requested_tools),
             policy_version=inp.policy_version,
         )
         return TurnDecision(

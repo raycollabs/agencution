@@ -11,9 +11,29 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import IO, Any
 
-from agencution.boxes import Actor, BoxSpec, Controller, DockerRuntime, FolderArtifacts, Policy
+from agencution.boxes import (
+    Actor,
+    BoxSpec,
+    Controller,
+    DockerRuntime,
+    FolderArtifacts,
+    Policy,
+    RuntimeUnavailableError,
+)
 from agencution.dashboard import Dashboard, User
-from agencution.stores import copy_store, open_store
+from agencution.stores import (
+    StoreConflictError,
+    StoreUnavailableError,
+    copy_store,
+    open_store,
+)
+
+
+def store_url(config: Path, data: dict[str, Any]) -> str:
+    # Sample: Read sqlite:work/a.db in /home/me/agencution.toml. Return sqlite:/home/me/work/a.db.
+    kind, _, place = str(data["store"]).partition(":")
+    local = kind in ("sqlite", "filesystem")
+    return f"{kind}:{config.resolve().parent / place}" if local else str(data["store"])
 
 
 def users_path(config: Path, data: dict[str, Any]) -> Path:
@@ -39,16 +59,13 @@ def add_user(config: Path, name: str, roles: list[str]) -> str:
 
 
 class App:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, readonly: bool = False) -> None:
         # Sample: Read agencution.toml with store sqlite:work/a.db and template report. Open one controller.
         with path.open("rb") as handle:
             data = tomllib.load(handle)
         self.root = path.resolve().parent
         self.tenant = str(data["tenant"])
         self.inputs = (self.root / data.get("inputs", "inputs")).resolve()
-        kind, _, place = str(data["store"]).partition(":")
-        local = kind in ("sqlite", "filesystem")
-        url = f"{kind}:{self.root / place}" if local else str(data["store"])
         self.specs = {
             name: BoxSpec(**{**item, "command": tuple(item["command"]),
                              "allow_hosts": tuple(item.get("allow_hosts", ()))})
@@ -59,7 +76,8 @@ class App:
         staging = (self.root / data.get("staging", "work/staging")).resolve()
         project = "agencution-" + hashlib.sha256(str(staging).encode()).hexdigest()[:12]
         self.controller = Controller(
-            open_store(url), FolderArtifacts(self.root / data.get("artifacts", "work/artifacts")),
+            open_store(store_url(path, data), readonly=readonly),
+            FolderArtifacts(self.root / data.get("artifacts", "work/artifacts")),
             DockerRuntime(
                 runtime.get("namespace", project), proxy_image=runtime.get("proxy_image"),
                 private_hosts=tuple(runtime.get("private_hosts", ())),
@@ -115,7 +133,7 @@ class App:
         while not stop.is_set():
             try:
                 self.controller.recover()
-                self.controller.run_all(self.max_active)
+                self.controller.run_all(self.max_active, stop, recover_seconds=30)
             except Exception as error:
                 print("Worker error: " + type(error).__name__, file=sys.stderr)
             stop.wait(1)
@@ -137,6 +155,8 @@ def handle(app: App, message: dict[str, Any]) -> dict[str, Any] | None:
         return None
     method, params = message.get("method"), message.get("params") or {}
     reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+    if not isinstance(params, dict):
+        return {**reply, "error": {"code": -32602, "message": "Invalid params"}}
     if method == "initialize":
         return {**reply, "result": {
             "protocolVersion": params.get("protocolVersion", "2025-06-18"),
@@ -176,7 +196,7 @@ def serve_mcp(app: App, source: IO[str], target: IO[str]) -> None:
         try:
             message = json.loads(line)
             reply = handle(app, message) if isinstance(message, dict) else None
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError):
             reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON"}}
         if reply is not None:
             target.write(json.dumps(reply) + "\n")
@@ -184,6 +204,30 @@ def serve_mcp(app: App, source: IO[str], target: IO[str]) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
+    # Sample: Run a template that is absent. Print one line with the reason. Return 2.
+    try:
+        return command(argv)
+    except StoreUnavailableError as error:
+        text = str(error)
+        if text in ("UndefinedTable", "InvalidSchemaName"):
+            text = 'The database has no tables. Run "agencution setup" one time with an owner login'
+        else:
+            text = "The store is not available: " + text
+    except StoreConflictError as error:
+        text = str(error)
+        if text == "Another controller uses this store":
+            text += '. Stop "agencution serve" first, or use PostgreSQL'
+    except RuntimeUnavailableError as error:
+        text = "Docker is not available: " + str(error)
+    except KeyError as error:
+        text = f"A value is absent in the configuration: {error.args[0]}"
+    except (ValueError, TypeError, OSError) as error:
+        text = str(error)
+    print("agencution: " + text, file=sys.stderr)
+    return 2
+
+
+def command(argv: list[str] | None = None) -> int:
     # Sample: Run "agencution run report march --goal Check". Print state DESTROYED and the finding IDs.
     parser = argparse.ArgumentParser(prog="agencution")
     parser.add_argument("--config", type=Path, default=Path("agencution.toml"))
@@ -198,6 +242,7 @@ def main(argv: list[str] | None = None) -> int:
     user = commands.add_parser("user", help="Add a dashboard user and print the token one time")
     user.add_argument("name")
     user.add_argument("--role", action="append", choices=["operator", "restricted", "viewer"])
+    commands.add_parser("setup", help="Create the tables of the store. PostgreSQL needs this one time")
     serve = commands.add_parser("serve")
     serve.add_argument("--port", type=int, default=8470)
     serve.add_argument("--mcp", action="store_true")
@@ -216,7 +261,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "user":
         print(add_user(args.config, args.name, args.role or ["operator"]))
         return 0
-    app = App(args.config)
+    if args.command == "setup":
+        with args.config.open("rb") as handle:
+            open_store(store_url(args.config, tomllib.load(handle)), migrate=True).close()
+        print("The store is ready")
+        return 0
+    app = App(args.config, readonly=args.command == "search")
     try:
         if args.command == "search":
             print(json.dumps(app.search(args.text), indent=1))

@@ -14,6 +14,7 @@ from agencution.stores import (
     CapabilityError, FilesystemStore, Insert, SqliteStore, StoreConflictError,
     StoreUnavailableError, Update, copy_store,
 )
+from agencution.stores import open_store
 from agencution.stores import filesystem as filesystem_module
 
 AT = "2026-12-24T10:00:00.000000Z"
@@ -230,3 +231,39 @@ class TestStoreCopy:
         target.write = real
         copy_store(source, target)
         assert len(target.rows("finding", "oil", limit=2000)) == 1000
+
+
+class TestReadOnly:
+    @pytest.mark.parametrize("kind", ["sqlite", "filesystem"])
+    def test_read_during_control(self, tmp_path, kind):
+        # Sample: Controller 1 holds the store. Open it for reading. Find F-1. A write is refused. A store with no data gives a clear error.
+        url = f"{kind}:{tmp_path / 'store'}"
+        with pytest.raises(StoreUnavailableError, match="no data"):
+            open_store(url, readonly=True)
+        owner = open_store(url)
+        owner.write(*[Insert(r) for r in world()])
+        reader = open_store(url, readonly=True)
+        assert [h.finding.id for h in reader.search("oil", "refund")] == ["F-1"]
+        with pytest.raises(StoreUnavailableError):
+            reader.write(Update("execution", ("oil", "E-1"), {"state": "APPROVED"}, {}))
+        owner.write(Update("execution", ("oil", "E-1"), {"state": "APPROVED"}, {}))
+        reader.close()
+        owner.close()
+        again = open_store(url, readonly=True)
+        assert again.one("execution", "oil", id="E-1").state == "APPROVED"
+        again.close()
+
+    def test_lease_adds_no_file(self, tmp_path):
+        # Sample: Renew the lease of E-1 50 times. Check no new file. Change its state. Open again. Check the state.
+        store = open_store(f"filesystem:{tmp_path / 'store'}")
+        store.write(*[Insert(r) for r in world()])
+        count = len(list((tmp_path / "store/commits").iterdir()))
+        for n in range(50):
+            store.write(Update("execution", ("oil", "E-1"), {"lease_until": f"2026-12-24T10:00:{n:02d}Z"}, {"generation": 0}))
+        assert len(list((tmp_path / "store/commits").iterdir())) == count
+        assert store.one("execution", "oil", id="E-1").lease_until.startswith("2026-12-24T10:00:49")
+        store.write(Update("execution", ("oil", "E-1"), {"state": "FAILED"}, {"generation": 0}))
+        store.close()
+        store = open_store(f"filesystem:{tmp_path / 'store'}")
+        assert store.one("execution", "oil", id="E-1").state == "FAILED"
+        store.close()

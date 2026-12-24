@@ -12,6 +12,12 @@ The host provides the tool registry, caller scope and allowed targets. Validate 
 
 A durable handler owns external operation identity and receipts. If the outcome is unknown, wait for reconciliation. A timeout cannot establish that a remote operation failed. An unavailable handler blocks external writes.
 
+If an external write raises an error, the outcome is unknown. The executor returns `WAIT_RECONCILIATION` and stops the batch. A handler that knows that nothing was sent must raise `AgencutionError` with another code. If the write is complete but its reply is too large or damaged, the status is `OK`, the reason names the problem, and there is no output.
+
+The executor cannot stop a Python handler that runs too long. Set a time limit in the handler, or run the work in a box.
+
+`max_turns` compares with `turn_seq`. `max_tool_calls` compares with `used_tool_calls` in the state. The remaining values in the state also apply.
+
 ## Public acceptance examples
 
 | Case | Input | Observable result |

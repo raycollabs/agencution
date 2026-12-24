@@ -5,12 +5,13 @@ import json
 import re
 import tempfile
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
 
 from agencution.boxes import Actor, BoxSpec, Controller
-from agencution.boxes.controller import ActionDeniedError
+from agencution.boxes.controller import ENDED, ActionDeniedError
 from agencution.contracts.digest import canonical_digest
 from agencution.delivery.git import ChangeRefusedError, GitError, GitRepository, PullRequestPort
 from agencution.records import Execution, Finding, Review
@@ -18,6 +19,7 @@ from agencution.stores import StoreConflictError, utc_now
 
 TEST_SCHEMA = "delivery.test/v1"
 TICKET = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]|\.(?!\.|lock$|$)){0,99}")
+NOT_STARTED = ("START_FAILED", "BOX_STOPPED")
 PROTECTED = (".github", "CODEOWNERS", "docs/CODEOWNERS", "**/.gitattributes", "**/.gitmodules")
 
 
@@ -46,20 +48,22 @@ class DeliveryFlow:
     def __init__(
         self, controller: Controller, repository: GitRepository, tickets: TicketPort,
         pulls: PullRequestPort, tenant: str, triage: BoxSpec, fix: BoxSpec, test: BoxSpec, *,
-        max_fixes: int = 3, protected: tuple[str, ...] = PROTECTED,
+        max_fixes: int = 3, max_starts: int = 5, retry_seconds: float = 30, protected: tuple[str, ...] = PROTECTED,
         low_risk: Callable[[Path], bool] = lambda change: False,
     ) -> None:
         # Sample: Permit 3 fix boxes and protect .github. A person approves each merge.
         self.controller, self.store = controller, controller.store
         self.repository, self.tickets, self.pulls = repository, tickets, pulls
         self.tenant, self.triage, self.fix, self.test = tenant, triage, fix, test
+        self.max_starts, self.retry_seconds = max_starts, retry_seconds
         self.max_fixes, self.protected, self.low_risk = max_fixes, protected, low_risk
 
     def _box(
         self, ticket: Ticket, kind: str, key: str, commit: str, spec: BoxSpec,
         parent: Execution | None, findings: list[Finding], args_digest: str | None = None,
-    ) -> Execution:
+    ) -> Execution | Stage:
         # Sample: Run test box 1 again after a crash. Return the stored box and start no second one.
+        # Sample: Docker does not start test box 1. Return WAITING. Call again after 30 s. Start test box 2.
         with tempfile.TemporaryDirectory(prefix="delivery-", dir=self.controller.staging) as name:
             source = Path(name) / "in"
             self.repository.export(commit, source / "repo")
@@ -69,15 +73,24 @@ class DeliveryFlow:
             known = [{"kind": f.kind, "title": f.title, "statement": f.statement, "data": f.data,
                       "digest": f.digest} for f in findings]
             (source / "findings.json").write_text(json.dumps(known), encoding="utf-8")
-            row = self.controller.request(
-                tenant=self.tenant, kind=kind, goal=f"{ticket.id}: {kind}", spec=spec, source=source,
-                actor=Actor("delivery-flow"), workflow_id=self.workflow(ticket.id),
-                parent_id=parent.id if parent else None,
-                request_key=f"{self.workflow(ticket.id)}:{key}", code_version=commit,
-                args_digest=args_digest,
-            )
-        self.controller.run(row)
-        return self.controller.get(self.tenant, row.id)
+            for number in range(1, self.max_starts + 1):
+                row = self.controller.request(
+                    tenant=self.tenant, kind=kind, goal=f"{ticket.id}: {kind}", spec=spec,
+                    source=source, actor=Actor("delivery-flow"),
+                    workflow_id=self.workflow(ticket.id), parent_id=parent.id if parent else None,
+                    request_key=f"{self.workflow(ticket.id)}:{key}" + (f":start:{number}" if number > 1 else ""),
+                    code_version=commit, args_digest=args_digest,
+                )
+                self.controller.run(row)
+                parent = row = self.controller.get(self.tenant, row.id)
+                if row.state not in ENDED:
+                    return Stage("WAITING", reason=f"{kind} {row.state}")
+                if row.state != "LOST" and row.reason_code not in NOT_STARTED:
+                    return row
+                ended = datetime.fromisoformat(row.ended_at or row.created_at)
+                if (datetime.now(UTC) - ended).total_seconds() < self.retry_seconds * 2 ** (number - 1):
+                    return Stage("WAITING", reason=f"{kind} {row.state} {row.reason_code}")
+        return Stage("FAILED", reason=f"{kind} did not run in {self.max_starts} attempts")
 
     @staticmethod
     def workflow(ticket_id: str) -> str:
@@ -133,15 +146,17 @@ class DeliveryFlow:
         ticket, kept = self._ticket(first, ticket_id)
         base = first.code_version if first else self.repository.head()
         parent = self._box(ticket, "delivery.triage", "triage", base, self.triage, None, [], kept)
+        if isinstance(parent, Stage):
+            return parent
         if parent.state != "DESTROYED":
-            return Stage(self._waiting(parent), reason=f"triage {parent.state} {parent.reason_code}")
+            return Stage("FAILED", reason=f"triage {parent.state} {parent.reason_code}")
         known = self._findings(parent)
         if not any(f.kind == "DEFECT" for f in known):
             return Stage("NOT_REPRODUCED")
         for number in range(1, self.max_fixes + 1):
             fix = self._box(ticket, "delivery.fix", f"fix:{number}", base, self.fix, parent, known)
-            if self._waiting(fix) == "WAITING":
-                return Stage("WAITING", reason=f"fix {fix.state}")
+            if isinstance(fix, Stage):
+                return fix
             parent = fix
             if fix.state != "DESTROYED":
                 continue
@@ -158,16 +173,13 @@ class DeliveryFlow:
                     continue
                 low_risk = self.low_risk(change)
             box = self._box(ticket, "delivery.test", f"test:{commit}", commit, self.test, fix, [])
-            if self._waiting(box) == "WAITING":
-                return Stage("WAITING", commit, reason=f"test {box.state}")
+            if isinstance(box, Stage):
+                return replace(box, commit=commit)
             result = self._result(box, commit)
             if result is not None and result.data.get("passed") is True:
                 return self._deliver(ticket, commit, box, result, low_risk)
             known += [*self._findings(fix), *self._findings(box)]
         return Stage("FIX_LIMIT", reason=f"{self.max_fixes} fixes did not pass")
-
-    def _waiting(self, row: Execution) -> str:
-        return "FAILED" if row.state in ("FAILED", "CANCELLED", "LOST", "DESTROYED") else "WAITING"
 
     def _deliver(
         self, ticket: Ticket, commit: str, box: Execution, result: Finding, low_risk: bool
@@ -195,8 +207,8 @@ class DeliveryFlow:
             except GitError as error:
                 return Stage("MERGE_CONFLICT", commit, pull, str(error))
             check = self._box(ticket, "delivery.test", f"merge:{merged}", merged, self.test, box, [])
-            if self._waiting(check) == "WAITING":
-                return Stage("WAITING", merged, pull)
+            if isinstance(check, Stage):
+                return replace(check, commit=merged, pull_request=pull)
             proof = self._result(check, merged)
             if proof is None or proof.data.get("passed") is not True:
                 return Stage("MERGE_TEST_FAILED", merged, pull)

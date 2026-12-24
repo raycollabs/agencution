@@ -10,7 +10,11 @@ Agencution owns ten tables: `execution`, `execution_event`, `submission`, `artif
 | Files | `filesystem:work/store` | Demonstration, reading and export. |
 | PostgreSQL | `postgresql://...` | Many controllers, bulk work and shared access. |
 
-SQLite and files permit one controller at a time. A second one stops with a clear message. They cannot protect one tenant from a person who can read the files. Use PostgreSQL when tenants must be separate.
+SQLite and files permit one controller at a time. A second one stops with a clear message. Other programs can open the store for reading at the same time. They cannot protect one tenant from a person who can read the files. Use PostgreSQL when tenants must be separate.
+
+The file store does not write a file for a new lease time. After a restart, the lease time is the one of the last state change.
+
+`agencution setup` creates the tables. PostgreSQL needs it one time, with the login that owns the tables.
 
 ## Rules in the database
 

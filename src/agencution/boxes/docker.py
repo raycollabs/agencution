@@ -189,8 +189,14 @@ class DockerRuntime:
 
     def destroy(self, name: str) -> None:
         # Sample: Destroy box E-1 two times. No error. Check that no container has its name.
+        # Sample: Two controllers destroy E-1 at the same time. Each one waits until the box is gone.
         for item in (name, name + "-proxy"):
             done = self._call("rm", "-f", "-v", item)
+            for _ in range(100):
+                if b"already in progress" not in done.stderr.lower():
+                    break
+                time.sleep(0.1)
+                done = self._call("rm", "-f", "-v", item)
             if done.returncode and b"no such container" not in done.stderr.lower():
                 raise RuntimeUnavailableError("docker rm failed")
         done = self._call("network", "rm", name + "-net")

@@ -60,6 +60,17 @@ def _safe_error_label(exc: BaseException) -> str:
     return type(exc).__name__
 
 
+def _refused_output(output: Any, limit: int) -> str | None:
+    # Sample: The reply has 70,000 bytes and the limit is 65,536. Return RESPONSE_TOO_LARGE.
+    try:
+        raw = canonical_json(dict(output))
+    except AgencutionError as error:
+        return error.code.value
+    except (TypeError, ValueError):
+        return ErrorCode.INVALID_ARGUMENT.value
+    return ErrorCode.RESPONSE_TOO_LARGE.value if len(raw) > limit else None
+
+
 class ToolExecutor:
     def __init__(
         self,
@@ -540,22 +551,25 @@ class ToolExecutor:
                     output_obj: Mapping[str, Any] = out or {}
                 else:
                     output_obj = entry.handler(dict(call.arguments))
-                raw_out = canonical_json(dict(output_obj))
-                if len(raw_out) > spec.max_response_bytes:
+                refused = _refused_output(output_obj, spec.max_response_bytes)
+                if refused is not None:
+                    # Sample: A payment was sent and its reply is too large. Return OK with no output.
+                    done = spec.effect_kind != ToolEffectKind.PURE_READ
+                    status = ToolStatus.OK if done else ToolStatus.ERROR
                     res = ToolResult(
                         call.call_id,
                         call.operation_id,
                         call.tool_name,
-                        ToolStatus.ERROR,
-                        ErrorCode.RESPONSE_TOO_LARGE.value,
+                        status,
+                        refused,
                     )
                     results.append(res)
                     self._emit(
                         events,
-                        event_type="TOOL_ERROR",
+                        event_type=f"TOOL_{status.value}",
                         call=call,
-                        status=ToolStatus.ERROR,
-                        reason_code=ErrorCode.RESPONSE_TOO_LARGE.value,
+                        status=status,
+                        reason_code=refused,
                         args_digest=args_digest,
                     )
                     continue
@@ -604,6 +618,28 @@ class ToolExecutor:
                     args_digest=args_digest,
                 )
             except Exception as exc:
+                if spec.effect_kind == ToolEffectKind.EXTERNAL_WRITE:
+                    # Sample: A payment gives TimeoutError. Return WAIT_RECONCILIATION and stop the batch.
+                    self._unknown_ops.add(call.operation_id)
+                    stopped_reason = ErrorCode.UNKNOWN_OUTCOME.value
+                    res = ToolResult(
+                        call.call_id,
+                        call.operation_id,
+                        call.tool_name,
+                        ToolStatus.WAIT_RECONCILIATION,
+                        stopped_reason,
+                        error_detail=_safe_error_label(exc),
+                    )
+                    results.append(res)
+                    self._emit(
+                        events,
+                        event_type="TOOL_WAIT_RECONCILIATION",
+                        call=call,
+                        status=ToolStatus.WAIT_RECONCILIATION,
+                        reason_code=stopped_reason,
+                        args_digest=args_digest,
+                    )
+                    continue
                 label = _safe_error_label(exc)
                 if strict or halt_on_error:
                     stopped_reason = ErrorCode.TOOL_ERROR.value

@@ -156,3 +156,31 @@ class G12LimitsTests:
             scope, call
         )
         assert res.status is ToolStatus.WAIT_RECONCILIATION
+
+    def test_write_with_unclear_reply(self) -> None:
+        # Sample: Send a payment. The reply is lost, too large or not JSON. Check that the result never says that the payment failed.
+        def pay(kind, handler, **limits):
+            class Port:
+                def execute(self, call, digest, run):
+                    return ToolStatus.OK, run(call.arguments), ""
+
+            reg, auth = ToolRegistry(), GrantStoreAuthPolicy()
+            reg.register(ToolSpec("pay", "1.0", kind, frozenset({"id"}), **limits), handler)
+            scope = PrincipalScope("p1", "T-ACME", frozenset({"pay"}), frozenset({"R31"}))
+            calls = [ToolCall(f"c{n}", f"op-{n}", "pay", "R31", {"id": n}) for n in (1, 2)]
+            for call in calls:
+                auth.issue(_grant(scope, call, call.call_id))
+            ex = ToolExecutor(reg, auth, FixedClock(), effect_port=Port())
+            return ex, [(r.status, r.reason_code) for r in ex.execute_batch(scope, calls).results]
+
+        def lost(args):
+            raise TimeoutError
+
+        write, read = ToolEffectKind.EXTERNAL_WRITE, ToolEffectKind.PURE_READ
+        ex, found = pay(write, lost)
+        assert found == [(ToolStatus.WAIT_RECONCILIATION, "UNKNOWN_OUTCOME"), (ToolStatus.SKIPPED, "UNKNOWN_OUTCOME")]
+        assert ex.unknown_operations == {"op-1"}
+        assert pay(write, lambda a: {"x": "y" * 99}, max_response_bytes=10)[1][0] == (ToolStatus.OK, "RESPONSE_TOO_LARGE")
+        assert pay(write, lambda a: {"x": object()})[1][0] == (ToolStatus.OK, "INVALID_ARGUMENT")
+        assert pay(read, lost)[1][0] == (ToolStatus.ERROR, "TOOL_ERROR")
+        assert pay(read, lambda a: {"x": "y" * 99}, max_response_bytes=10)[1][0] == (ToolStatus.ERROR, "RESPONSE_TOO_LARGE")

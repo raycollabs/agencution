@@ -43,7 +43,6 @@ class TurnLimits:
     max_stall_turns: int = 3
     max_turns: int = 12
     max_tool_calls: int = 20
-    max_observation_bytes: int = 65_536
 
 
 @dataclass(frozen=True)
@@ -57,6 +56,7 @@ class TurnState:
     remaining_tool_calls: int = 20
     unresolved_operations: tuple[str, ...] = ()
     policy_version: str = SCHEMA_VERSION
+    used_tool_calls: int = 0
 
 
 @dataclass(frozen=True)
@@ -106,7 +106,6 @@ class ToolSpec:
     allowed_fields: frozenset[str]
     required_fields: frozenset[str] = frozenset()
     max_response_bytes: int = 65_536
-    timeout_seconds: float = 5.0
 
 
 @dataclass(frozen=True)

@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from typing import Any
 
 from agencution.records import apply_postgres, columns
-from agencution.stores.base import Capabilities, Hit, Operation, SqlStore
+from agencution.stores.base import Capabilities, Hit, Operation, SqlStore, StoreUnavailableError
 
 
 class PostgresStore(SqlStore):
@@ -22,8 +22,11 @@ class PostgresStore(SqlStore):
         self.conflicts = (psycopg.IntegrityError, psycopg.DataError)
         self.db: Any = None
         if migrate:
-            with psycopg.connect(url, connect_timeout=5) as owner:
-                apply_postgres(owner)
+            try:
+                with psycopg.connect(url, connect_timeout=5) as owner:
+                    apply_postgres(owner)
+            except psycopg.Error as error:
+                raise StoreUnavailableError(type(error).__name__) from error
 
     def _open(self) -> Any:
         # Sample: The server drops the connection. The next call opens a new one.

@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from agencution.records import apply_sqlite, columns, open_sqlite
-from agencution.stores.base import Capabilities, Hit, Operation, SqlStore
+from agencution.stores.base import Capabilities, Hit, Operation, SqlStore, StoreUnavailableError
 from agencution.stores.lock import FolderLock
 
 
@@ -24,6 +24,8 @@ class SqliteStore(SqlStore):
         if not readonly:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             self.guard = FolderLock(self.path.with_name(self.path.name + ".lock"))
+        elif not self.path.is_file():
+            raise StoreUnavailableError("The store has no data yet")
         try:
             self.db = open_sqlite(self.path, readonly=readonly)
             if not readonly:

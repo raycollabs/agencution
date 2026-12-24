@@ -17,15 +17,15 @@ from agencution.stores.postgres import PostgresStore
 from agencution.stores.sqlite import SqliteStore
 
 
-def open_store(url: str, *, migrate: bool = False) -> SqlStore:
+def open_store(url: str, *, migrate: bool = False, readonly: bool = False) -> SqlStore:
     # Sample: Open sqlite:work/agencution.db. Return SqliteStore. Open mysql:x. Raise ValueError.
     if url.startswith(("postgresql://", "postgres://")):
         return PostgresStore(url, migrate=migrate)
     kind, _, path = url.partition(":")
     if kind == "sqlite" and path:
-        return SqliteStore(path)
+        return SqliteStore(path, readonly=readonly)
     if kind == "filesystem" and path:
-        return FilesystemStore(path)
+        return FilesystemStore(path, readonly=readonly)
     raise ValueError("Use sqlite:PATH, filesystem:PATH or postgresql://URL")
 
 
