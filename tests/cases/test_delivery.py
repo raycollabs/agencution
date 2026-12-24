@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -185,3 +186,23 @@ class TestDelivery:
         flow.protected = ("tests",)
         assert flow.advance("PAY-101").state == "FIX_LIMIT" and "test" not in kinds(flow)
 
+
+    def test_change_cannot_hide_a_test(self, flow, tmp_path):
+        # Sample: A fix marks tests/test_a.py with export-ignore. Export the commit. Check that the test file is there.
+        repo, change, target = flow.repository, tmp_path / "change", tmp_path / "target"
+        push(repo, "tests/test_a.py", "x = 1")
+        change.mkdir()
+        (change / ".gitattributes").write_text("tests/test_a.py export-ignore\n")
+        repo.export(repo.commit(repo.head(), change, (), "Hide"), target)
+        assert (target / "tests/test_a.py").read_text() == "x = 1"
+
+    def test_pull_text_is_quoted(self, flow):
+        # Sample: The test output has "@everyone" and a code fence. Check that both stay inside one code block of the PR.
+        texts = []
+        flow.test = replace(flow.test, command=("python", "-c", TEST.replace(
+            '(out / "test.log").read_text()[-500:]', '"```\\n@everyone"')))
+        real = flow.pulls.create
+        flow.pulls.create = lambda branch, base, title, body: (texts.append(body), real(branch, base, title, body))[1]
+        assert flow.advance("PAY-101").state == "WAITING_REVIEW"
+        before, inside, after = texts[0].split("```")
+        assert "@everyone" in inside and "@everyone" not in before + after

@@ -2,9 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
-import tarfile
 import tempfile
-from io import BytesIO
 from pathlib import Path, PurePosixPath
 from typing import Protocol
 
@@ -50,11 +48,30 @@ class GitRepository:
     def export(self, commit: str, target: Path) -> None:
         # Sample: Export commit C-1 to a folder with no .git folder. A link in the tree raises GitError.
         target.mkdir(parents=True)
-        with tarfile.open(fileobj=BytesIO(self._git("archive", "--format=tar", commit))) as archive:
-            for member in archive:
-                if not member.isfile() and not member.isdir() and member.type != tarfile.XGLTYPE:
-                    raise GitError("The commit has a link or a special file")
-            archive.extractall(target, filter="data")
+        items = []
+        for line in self._git("ls-tree", "-r", "-z", commit).split(b"\0")[:-1]:
+            info, _, raw = line.partition(b"\t")
+            mode, kind, blob = info.split()
+            name = os.fsdecode(raw)
+            if kind != b"blob" or mode == b"120000":
+                raise GitError("The commit has a link or a special file")
+            if any(p in ("..", ".git") or set(p) & set('\\:') for p in name.split("/")):
+                raise GitError("The commit has an unsafe path")
+            items.append((name, mode, blob))
+        data = self._git("cat-file", "--batch", data=b"".join(i[2] + b"\n" for i in items))
+        place = 0
+        for name, mode, _ in items:
+            start = data.index(b"\n", place) + 1
+            size = int(data[place:start].split()[2])
+            path = target / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                with path.open("xb") as handle:
+                    handle.write(data[start:start + size])
+            except OSError as error:
+                raise GitError("The commit has a path that this host cannot store") from error
+            path.chmod(0o755 if mode == b"100755" else 0o644)
+            place = start + size + 1
 
     def commit(self, base: str, change: Path, protected: tuple[str, ...], message: str) -> str:
         # Sample: Put change/refund.py on commit C-1. Repeat it. Return the same commit ID.

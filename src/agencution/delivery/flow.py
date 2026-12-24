@@ -149,7 +149,8 @@ class DeliveryFlow:
         self.repository.set_branch(branch, commit)
         pull = self.pulls.find(branch)
         if pull is None:
-            body = f"Commit {commit}\n\n{result.statement}\n\nTest box: {box.id}\nResult: {result.digest}"
+            text = result.statement.replace("`", "'")
+            body = f"Commit {commit}\n\n```\n{text}\n```\n\nTest box: {box.id}\nResult: {result.digest}"
             pull = self.pulls.create(branch, self.repository.main, f"{ticket.id}: {ticket.title}", body)
         if low_risk and result.status == "PROPOSED":
             self._review(result, self.controller.policy.name, "Low-risk change")
