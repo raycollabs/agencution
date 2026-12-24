@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import mimetypes
 import re
 from pathlib import Path
@@ -20,15 +21,24 @@ from agencution.records import (
     Submission,
     finding_digest,
 )
+from agencution.records.models import RELATIONS
 from agencution.stores import Insert, SqlStore, StoreConflictError, utc_now
 from agencution.stores.base import Operation
 
 MANIFEST = "manifest.json"
 SECRETS = (
     re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
-    re.compile(rb"\bAKIA[0-9A-Z]{16}\b"),
+    re.compile(rb"\bA(?:KIA|SIA)[0-9A-Z]{16}\b"),
     re.compile(rb"\bsk-[A-Za-z0-9_-]{20,}"),
     re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{30,}"),
+    re.compile(rb"\bgithub_pat_[A-Za-z0-9_]{30,}"),
+    re.compile(rb"\bglpat-[A-Za-z0-9_-]{20,}"),
+    re.compile(rb"\b[rs]k_live_[A-Za-z0-9]{16,}"),
+    re.compile(rb"\bAIza[A-Za-z0-9_-]{35}"),
+    re.compile(rb"\bxox[abeprs]-[A-Za-z0-9-]{20,}"),
+    re.compile(rb"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}"),
+    re.compile(rb"(?i)\bbearer\s{1,4}[A-Za-z0-9._~+/-]{20,}"),
+    re.compile(rb"://[^\s/:@]{1,200}:[^\s/@]{8,200}@"),
     re.compile(rb"(?i)\b(?:password|passwd|api[_-]?key|secret)\b[\"']?\s*[:=]\s*[\"']?[^\s\"']{8,}"),
 )
 NEEDS_EVIDENCE = frozenset({"FACT", "DEFECT", "METRIC"})
@@ -61,6 +71,13 @@ def _shape(value: Any, kind: str) -> dict[str, Any]:
     return dict(value)
 
 
+def _number(text: str) -> float:
+    # Sample: Read 0.9. Return it. Read NaN or 1e999. Raise ManifestError.
+    value = float(text)
+    _need(math.isfinite(value), "A number is not finite")
+    return value
+
+
 def _items(value: Any, name: str) -> list[Any]:
     _need(isinstance(value, list) and len(value) <= 10_000, f"{name} must be a list")
     return list(value)
@@ -76,7 +93,8 @@ def build(execution: Execution, folder: Path, submission_index: int = 1) -> tupl
         raw = (folder / name).read_bytes()
         _need(not any(p.search(raw) for p in SECRETS), f"A secret is in {name}")
     try:
-        document = _shape(json.loads((folder / MANIFEST).read_text(encoding="utf-8")), "")
+        text = (folder / MANIFEST).read_text(encoding="utf-8")
+        document = _shape(json.loads(text, parse_float=_number, parse_constant=_number), "")
     except (UnicodeDecodeError, json.JSONDecodeError):
         raise ManifestError("manifest.json is not valid JSON") from None
     declared = document.get("files", {})
@@ -134,9 +152,10 @@ def build(execution: Execution, folder: Path, submission_index: int = 1) -> tupl
             )))
         for number, link in enumerate(links, 1):
             target = link.get("finding")
+            _need(link.get("relation") in RELATIONS, f"Finding {key} has a wrong relation")
             late.append(Insert(FindingLink(
                 **common, id=f"L-{ids[key][2:]}-{number}", finding_id=ids[key],
-                relation=str(link.get("relation")),
+                relation=link["relation"],
                 target_finding_id=ids.get(target, target) if target else None,
                 target_ref=link.get("ref"),
             )))

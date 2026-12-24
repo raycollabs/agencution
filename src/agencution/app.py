@@ -56,13 +56,16 @@ class App:
         }
         rules = data.get("policy", {})
         runtime = data.get("runtime", {})
+        staging = (self.root / data.get("staging", "work/staging")).resolve()
+        project = "agencution-" + hashlib.sha256(str(staging).encode()).hexdigest()[:12]
         self.controller = Controller(
             open_store(url), FolderArtifacts(self.root / data.get("artifacts", "work/artifacts")),
             DockerRuntime(
-                runtime.get("namespace", "agencution"), proxy_image=runtime.get("proxy_image"),
+                runtime.get("namespace", project), proxy_image=runtime.get("proxy_image"),
                 private_hosts=tuple(runtime.get("private_hosts", ())),
+                container_runtime=runtime.get("container_runtime"),
             ),
-            self.root / data.get("staging", "work/staging"),
+            staging,
             Policy(
                 auto_run_kinds=frozenset(rules.get("auto_run", ())),
                 auto_accept_kinds=frozenset(rules.get("auto_accept", ())),

@@ -38,12 +38,14 @@ class RunResult:
 
 class DockerRuntime:
     def __init__(
-        self, namespace: str = "agencution", docker: str = "docker", *,
+        self, namespace: str, docker: str = "docker", *,
         proxy_image: str | None = None, private_hosts: tuple[str, ...] = (),
+        container_runtime: str | None = None,
     ) -> None:
-        # Sample: Use namespace test-1. Its cleanup touches no box of another namespace.
+        # Sample: Use namespace test-1. Its cleanup touches no box of another namespace. Set runtime runsc for gVisor.
         self.namespace, self.docker = namespace, docker
         self.proxy_image, self.private_hosts = proxy_image, private_hosts
+        self.container_runtime = container_runtime
 
     def name(self, tenant: str, execution_id: str) -> str:
         # Sample: Box E-1 of oil always gives the same name. Box E-1 of gas gives another one.
@@ -81,6 +83,8 @@ class DockerRuntime:
             "--mount", f"type=bind,source={source},target=/in,readonly",
             "--workdir", "/tmp", "--entrypoint", "sleep",  # noqa: S108
         ]
+        if self.container_runtime:
+            args += ["--runtime", self.container_runtime]
         for key, value in sorted(env.items()):
             args += ["--env", f"{key}={value}"]
         done = self._call(*args, spec.image, "infinity", timeout=120)

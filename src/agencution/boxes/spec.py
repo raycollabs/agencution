@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -24,11 +25,16 @@ class BoxSpec:
     env: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        # Sample: Set seconds 0 or host "*". Raise ValueError.
+        # Sample: Set seconds 0, cpus infinity, host "*" or port 0. Raise ValueError.
         limits = (self.seconds, self.cpus, self.memory_mb, self.pids, self.output_mb)
-        if not IMAGE.fullmatch(self.image) or not self.command or min(limits) <= 0:
+        if not IMAGE.fullmatch(self.image) or not self.command or not all(
+            math.isfinite(limit) and limit > 0 for limit in limits
+        ):
             raise ValueError("The box spec has an invalid image, command or limit")
-        if any(not HOST.fullmatch(host) for host in self.allow_hosts):
+        if any(
+            not HOST.fullmatch(host) or not 1 <= int(host.rsplit(":", 1)[1]) <= 65535
+            for host in self.allow_hosts
+        ):
             raise ValueError("An allowed host needs the form name:port")
 
     @property

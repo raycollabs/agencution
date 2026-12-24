@@ -33,6 +33,7 @@ from agencution.stores import (
 from agencution.stores.base import Operation
 
 ENDED = ("DESTROYED", "FAILED", "CANCELLED", "LOST")
+WAITING = ("REQUESTED", "APPROVED")
 ACTIVE = ("RUNNING", "SUBMITTING", "SUBMITTED", "HOLD")
 
 
@@ -88,6 +89,7 @@ class Controller:
     def _event(
         self, tenant: str, execution_id: str, event_type: str, state: str | None, actor: str,
         reason: str | None = None, note: str | None = None, output_digest: str | None = None,
+        args_digest: str | None = None,
     ) -> Insert:
         last = self.store.rows(
             "execution_event", tenant, execution_id=execution_id, newest=True, limit=1
@@ -95,7 +97,7 @@ class Controller:
         return Insert(ExecutionEvent(
             tenant=tenant, execution_id=execution_id, seq=last[0].seq + 1 if last else 1,
             event_type=event_type, state=state, actor=actor, reason_code=reason,
-            note=note, output_digest=output_digest, created_at=utc_now(),
+            note=note, args_digest=args_digest, output_digest=output_digest, created_at=utc_now(),
         ))
 
     def _move(
@@ -123,40 +125,73 @@ class Controller:
     def request(
         self, *, tenant: str, kind: str, goal: str, spec: BoxSpec, source: Path, actor: Actor,
         workflow_id: str | None = None, parent_id: str | None = None, request_key: str | None = None,
-        code_version: str | None = None,
+        code_version: str | None = None, args_digest: str | None = None,
     ) -> Execution:
         # Sample: Request box E-1 with key K-1 two times. Return the same box. Copy its input one time.
         if spec.seconds > self.policy.max_seconds:
             raise ActionDeniedError("The box needs more time than the policy permits")
         text = canonical_digest([tenant, request_key]) if request_key else secrets.token_hex(32)
         execution_id = "E-" + text[:20]
-        held = self.store.one("execution", tenant, id=execution_id)
-        if held is not None:
-            if (held.spec_digest, held.input_digest) != (spec.digest, folder_digest(source)):
-                raise StoreConflictError("The request key has another box spec or input")
-            return held  # type: ignore[no-any-return]
         folder = self._folder(tenant, execution_id)
-        shutil.rmtree(folder, ignore_errors=True)
-        folder_digest(source)
-        shutil.copytree(source, folder / "in")
-        for path in (folder / "in", *(folder / "in").rglob("*")):
-            path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o100 else 0o644)
-        (folder / "spec.json").write_text(json.dumps(asdict(spec)), encoding="utf-8")
+        held = self._same(tenant, execution_id, spec, source)
+        if held and (held.state not in WAITING or (folder / "spec.json").is_file()):
+            return held
         parent = self.get(tenant, parent_id) if parent_id else None
-        state = "APPROVED" if kind in self.policy.auto_run_kinds else "REQUESTED"
-        row = Execution(
-            tenant=tenant, id=execution_id,
-            workflow_id=workflow_id or (parent.workflow_id if parent else "W-" + execution_id[2:]),
-            parent_id=parent_id, kind=kind, goal=goal, state=state,
-            attempt=parent.attempt + 1 if parent and parent.kind == kind else 1,
-            spec_digest=spec.digest, input_digest=folder_digest(folder / "in"),
-            code_version=code_version, created_at=utc_now(),
-        )
-        reason = self.policy.name if state == "APPROVED" else None
-        self.store.write(
-            Insert(row), self._event(tenant, execution_id, "REQUESTED", state, actor.id, reason)
-        )
-        return row
+        part = self.staging / f"{folder.name}.{secrets.token_hex(4)}"
+        try:
+            self._stage(part, spec, source)
+            if held is None:
+                state = "APPROVED" if kind in self.policy.auto_run_kinds else "REQUESTED"
+                first = parent.workflow_id if parent else "W-" + execution_id[2:]
+                row = Execution(
+                    tenant=tenant, id=execution_id, workflow_id=workflow_id or first,
+                    parent_id=parent_id, kind=kind, goal=goal, state=state,
+                    attempt=parent.attempt + 1 if parent and parent.kind == kind else 1,
+                    spec_digest=spec.digest, input_digest=folder_digest(part / "in"),
+                    code_version=code_version, created_at=utc_now(),
+                )
+                reason = self.policy.name if state == "APPROVED" else None
+                event = self._event(tenant, execution_id, "REQUESTED", state, actor.id, reason,
+                                    args_digest=args_digest)
+                try:
+                    self.store.write(Insert(row), event)
+                    held = row
+                except StoreConflictError:
+                    held = self._same(tenant, execution_id, spec, source)
+                    if held is None:
+                        raise
+            self._place(part, folder, held)
+            return held
+        finally:
+            shutil.rmtree(part, ignore_errors=True)
+
+    def _same(
+        self, tenant: str, execution_id: str, spec: BoxSpec, source: Path
+    ) -> Execution | None:
+        # Sample: Key K-1 has input A. Send input A. Return its box. Send input B. Raise StoreConflictError.
+        held: Execution | None = self.store.one("execution", tenant, id=execution_id)
+        if held and (held.spec_digest, held.input_digest) != (spec.digest, folder_digest(source)):
+            raise StoreConflictError("The request key has another box spec or input")
+        return held
+
+    @staticmethod
+    def _stage(part: Path, spec: BoxSpec, source: Path) -> None:
+        # Sample: Copy log.txt with mode 0600. The copy has mode 0644. A link raises ValueError.
+        folder_digest(source)
+        shutil.copytree(source, part / "in")
+        for path in (part / "in", *(part / "in").rglob("*")):
+            path.chmod(0o755 if path.is_dir() or path.stat().st_mode & 0o100 else 0o644)
+        (part / "spec.json").write_text(json.dumps(asdict(spec)), encoding="utf-8")
+
+    def _place(self, part: Path, folder: Path, row: Execution) -> None:
+        # Sample: Two callers place the input of E-1. Keep one folder. E-1 already ended. Keep none.
+        try:
+            part.rename(folder)
+        except OSError:
+            if not (folder / "spec.json").is_file() and self.get(row.tenant, row.id).state in WAITING:
+                raise
+        if self.get(row.tenant, row.id).state in ENDED:
+            shutil.rmtree(folder, ignore_errors=True)
 
     @staticmethod
     def request_digest(row: Execution) -> str:
@@ -224,8 +259,10 @@ class Controller:
 
     def _clean(self, row: Execution) -> None:
         # Sample: Remove the container and the staging folder of E-1.
-        self.runtime.destroy(self.runtime.name(row.tenant, row.id))
-        shutil.rmtree(self._folder(row.tenant, row.id), ignore_errors=True)
+        try:
+            self.runtime.destroy(self.runtime.name(row.tenant, row.id))
+        finally:
+            shutil.rmtree(self._folder(row.tenant, row.id), ignore_errors=True)
 
     def claim(
         self, tenant: str | None = None, execution_id: str | None = None
@@ -372,7 +409,7 @@ class Controller:
 
     def recover(self) -> dict[str, str]:
         # Sample: Controller 1 stopped with 3 boxes. Controller 2 ends each one. Return 3 states.
-        result, known = {}, set()
+        result, known, names = {}, set(), self.runtime.names()
         for tenant in self.store.tenants():
             for row in self.store.rows("execution", tenant, state=ACTIVE, limit=100_000):
                 known.add(self.runtime.name(tenant, row.id))
@@ -382,22 +419,20 @@ class Controller:
                     result[row.id] = self._recover(row)
                 except StoreConflictError:
                     result[row.id] = self.get(tenant, row.id).state
-        for name in self.runtime.names():
-            if name not in known and not any(
-                name == self.runtime.name(t, e) for t, e in list(self.mine)
-            ):
+        for name in names:
+            if name not in known:
                 self.runtime.destroy(name)
         return result
 
     def _recover(self, row: Execution) -> str:
-        # Sample: E-1 is SUBMITTED. Destroy it. E-2 is RUNNING with no controller. Mark it LOST.
+        # Sample: E-1 is SUBMITTED. Destroy it. E-2 is RUNNING with full output. Submit it. E-3 has no output. Mark it LOST.
         held = (self._folder(row.tenant, row.id) / "out").is_dir()
         if row.state == "SUBMITTED":
             submission = self.store.one("submission", row.tenant, execution_id=row.id)
             if submission is not None:
                 self._auto_accept(row, submission.id)
             return self._destroy(row)
-        if row.state in ("SUBMITTING", "HOLD") and held:
+        if held:
             events = self.store.rows(
                 "execution_event", row.tenant, execution_id=row.id, state="HOLD", limit=1
             )
