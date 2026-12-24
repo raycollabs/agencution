@@ -32,6 +32,7 @@ SECRETS = (
     re.compile(rb"\bsk-[A-Za-z0-9_-]{20,}"),
     re.compile(rb"\bgh[pousr]_[A-Za-z0-9]{30,}"),
     re.compile(rb"\bgithub_pat_[A-Za-z0-9_]{30,}"),
+    re.compile(rb"\bwhsec_[A-Za-z0-9+/=]{20,}"),
     re.compile(rb"\bglpat-[A-Za-z0-9_-]{20,}"),
     re.compile(rb"\b[rs]k_live_[A-Za-z0-9]{16,}"),
     re.compile(rb"\bAIza[A-Za-z0-9_-]{35}"),

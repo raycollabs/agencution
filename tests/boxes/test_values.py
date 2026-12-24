@@ -13,6 +13,7 @@ KEYS = {
     "jwt": "eyJhbGciOiJIUzI1NiJ9." + "eyJzdWIiOiIxIn0." + "d" * 43,
     "bearer": "Authorization: Bearer " + "e" * 40, "url": "postgres://app:" + "hunter2hunter2@db/pay",
     "anthropic": "sk-" + "ant-api03-" + "f" * 40, "stripe": "sk_" + "live_" + "g" * 24,
+    "webhook": "wh" + "sec_" + "k" * 32,
     "github": "github" + "_pat_" + "h" * 40, "gitlab": "glpat" + "-" + "j" * 20,
 }
 GOOD = ["https://example.com/a:b@c", "The bearer of this letter", "postgres://db/pay", "eyJ is a prefix", "Asia"]

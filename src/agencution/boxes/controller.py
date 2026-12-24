@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 import shutil
 import threading
+import time
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
@@ -32,6 +34,9 @@ from agencution.stores import (
 )
 from agencution.stores.base import Operation
 
+ROWS = 100_000
+OLD_SECONDS = 86_400
+STAGED = re.compile(r"[0-9a-f]{32}(\.[0-9a-f]{8})?|delivery-.+")
 ENDED = ("DESTROYED", "FAILED", "CANCELLED", "LOST")
 WAITING = ("REQUESTED", "APPROVED")
 ACTIVE = ("RUNNING", "SUBMITTING", "SUBMITTED", "HOLD")
@@ -409,20 +414,41 @@ class Controller:
 
     def recover(self) -> dict[str, str]:
         # Sample: Controller 1 stopped with 3 boxes. Controller 2 ends each one. Return 3 states.
-        result, known, names = {}, set(), self.runtime.names()
+        result, known, names, full = {}, set(), self.runtime.names(), False
+        folders = self._old_folders()
         for tenant in self.store.tenants():
-            for row in self.store.rows("execution", tenant, state=ACTIVE, limit=100_000):
-                known.add(self.runtime.name(tenant, row.id))
+            rows = self.store.rows("execution", tenant, state=(*WAITING, *ACTIVE), limit=ROWS)
+            full = full or len(rows) == ROWS
+            for row in rows:
+                known |= {self.runtime.name(tenant, row.id), self._folder(tenant, row.id).name}
+                if row.state in WAITING:
+                    continue
                 if (tenant, row.id) in self.mine or (row.lease_until or "") > utc_now():
                     continue
                 try:
                     result[row.id] = self._recover(row)
                 except StoreConflictError:
                     result[row.id] = self.get(tenant, row.id).state
+        if full:
+            return result
         for name in names:
             if name not in known:
                 self.runtime.destroy(name)
+        for folder in folders:
+            if folder.name not in known:
+                shutil.rmtree(folder, ignore_errors=True)
         return result
+
+    def _old_folders(self) -> list[Path]:
+        # Sample: A caller stopped 2 days ago during a copy. Return its folder. Do not return a copy of this hour.
+        found, limit = [], time.time() - OLD_SECONDS
+        for path in self.staging.iterdir():
+            try:
+                if STAGED.fullmatch(path.name) and path.stat().st_mtime < limit:
+                    found.append(path)
+            except FileNotFoundError:
+                continue
+        return found
 
     def _recover(self, row: Execution) -> str:
         # Sample: E-1 is SUBMITTED. Destroy it. E-2 is RUNNING with full output. Submit it. E-3 has no output. Mark it LOST.

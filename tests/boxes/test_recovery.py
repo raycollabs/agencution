@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 import threading
 import time
@@ -163,3 +164,41 @@ class TestContainerRuntime:
         done = subprocess.run(["docker", "inspect", "-f", "{{.HostConfig.Runtime}}", name],
                               capture_output=True, text=True, check=True)
         assert done.stdout.strip() == "runc"
+
+class TestOldFolders:
+    def test_old_folder_is_removed(self, build, source):
+        # Sample: Old folders of an ended box, a stopped copy and a delivery stay after a crash. Remove them. Keep a new copy, a waiting box and a file of a person.
+        c = build()
+        waiting = c.request(tenant="oil", kind="release", goal="Wait", source=source, actor=Actor("a"),
+                            spec=BoxSpec(image=IMAGE, command=("true",)))
+        old, keep = ["a" * 32, "b" * 32 + ".12345678", "delivery-x"], ["c" * 32 + ".12345678", "notes"]
+        for name in old + keep:
+            (c.staging / name / "in").mkdir(parents=True)
+        held = c._folder("oil", waiting.id)
+        for path in [c.staging / n for n in [*old, "notes"]] + [held]:
+            os.utime(path, (1, 1))
+        c.recover()
+        assert {p.name for p in c.staging.iterdir()} == {*keep, held.name}
+
+    def test_too_many_rows(self, build, source, monkeypatch):
+        # Sample: The store has more active boxes than one read returns. Check that the cleanup destroys no box.
+        c = build()
+        monkeypatch.setattr("agencution.boxes.controller.ROWS", 1)
+        for n in range(2):
+            row = ask(c, source, key=str(n))
+            c.claim("oil", row.id)
+            c.runtime.start("oil", row.id, BoxSpec(image=IMAGE, command=("true",)), source)
+        c.recover()
+        assert len(c.runtime.names()) == 2
+
+
+class TestFailedStart:
+    @pytest.mark.parametrize("part", ["proxy", "box"])
+    def test_nothing_stays(self, build, source, part):
+        # Sample: The proxy image or the box image is absent. Check START_FAILED, no proxy and no network, with no cleanup call.
+        c = build()
+        c.runtime = DockerRuntime(c.runtime.namespace, proxy_image="absent:1" if part == "proxy" else IMAGE)
+        row = c.request(tenant="oil", kind="work", goal="x", source=source, actor=Actor("a"), spec=BoxSpec(
+            image="absent:1" if part == "box" else IMAGE, command=("true",), allow_hosts=("a.example:443",)))
+        assert c.run(row) == "FAILED" and c.runtime.names() == []
+        assert c.get("oil", row.id).reason_code == "START_FAILED"
