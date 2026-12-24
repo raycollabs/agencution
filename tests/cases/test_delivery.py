@@ -8,6 +8,7 @@ import pytest
 
 from agencution.boxes import ActionDeniedError, Actor, BoxSpec
 from agencution.delivery import DeliveryFlow, GitRepository, Ticket
+from agencution.delivery.git import GitError
 from agencution.stores import StoreConflictError
 
 IMAGE = "python:3.13.7-slim-bookworm"
@@ -236,3 +237,17 @@ class TestDelivery:
         assert repo.head() == main and flow.advance("PAY-101") == again
         flow.approve("PAY-101", again.commit, PRIYA, "The merged file is correct")
         assert flow.advance("PAY-101").state == "MERGED" and repo.head() == again.commit
+
+    @pytest.mark.parametrize("name", ["A:refs/heads/main", "../x", "a b", "", "x.lock", "a*", "-x"])
+    def test_unsafe_ticket_name(self, flow, name):
+        # Sample: The ticket name is "A:refs/heads/main". Check ValueError and no box.
+        with pytest.raises(ValueError):
+            flow.advance(name)
+        assert flow.store.rows("execution", "pay") == []
+
+    def test_git_fault_uses_no_fix(self, flow, monkeypatch):
+        # Sample: The disk of the repository is full. Check GitError and one fix box, not three.
+        monkeypatch.setattr(flow.repository, "commit", lambda *a: (_ for _ in ()).throw(GitError("full")))
+        with pytest.raises(GitError):
+            flow.advance("PAY-101")
+        assert kinds(flow) == ["triage", "fix"]

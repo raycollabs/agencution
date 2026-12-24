@@ -93,6 +93,8 @@ class TestConnectors:
         url, state = server
         with pytest.raises(ValueError):
             GitHubPulls("acme/pay", "s3cret", "http://github.example")
+        with pytest.raises(ValueError):
+            GitHubPulls("acme/pay", "s3cret", "file://localhost/etc")
         state["redirect"] = True
         with pytest.raises(ConnectorError) as error:
             GitHubPulls("acme/pay", "s3cret", url).find("x")

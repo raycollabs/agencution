@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import tempfile
 import unicodedata
@@ -17,6 +18,7 @@ REDIRECTS = frozenset({
     "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
 })
 DELETED = "deleted.txt"
+SHORT_NAME = re.compile(r"[^.]{1,6}~[0-9]+(\.[^.]{0,3})?")
 
 
 class PullRequestPort(Protocol):
@@ -34,6 +36,39 @@ def _fold(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
+def _unsafe(name: str) -> bool:
+    # Sample: Read GITHUB~1/ci.yml, ".github./x" or a name with a hidden character. Return True.
+    return not name.isprintable() or any(
+        part in ("", ".", "..") or part != part.rstrip(". ") or set(part) & set('\\:')
+        or _fold(part) == ".git" or SHORT_NAME.fullmatch(part) for part in name.split("/")
+    )
+
+
+def _guards(protected: tuple[str, ...]) -> list[str]:
+    # Sample: Read .github/ and **/.gitattributes. Return .github and **/.gitattributes. Read "/". Raise ValueError.
+    found = []
+    for entry in protected:
+        name = entry.removesuffix("/")
+        last = name.removeprefix("**/")
+        if _unsafe(last) or (last != name and "/" in last):
+            raise ValueError(f"The protected path is not valid: {entry!r}")
+        found.append(_fold(name))
+    return found
+
+
+def _guarded(name: str, guards: list[str]) -> bool:
+    # Sample: Protect .github and **/.gitattributes. Return True for .GitHub/ci.yml and src/.gitattributes.
+    text = _fold(name)
+    return any(
+        text.rpartition("/")[2] == guard[3:] if guard.startswith("**/")
+        else (text + "/").startswith(guard + "/") for guard in guards
+    )
+
+
+class ChangeRefusedError(GitError):
+    pass
+
+
 class GitRepository:
     def __init__(self, path: str | Path, main: str = "main", remote: str | None = None) -> None:
         # Sample: Open a bare repository with branch main. With remote origin, read and push that remote.
@@ -44,7 +79,7 @@ class GitRepository:
         done = subprocess.run(
             ["git", "-c", "core.hooksPath=/dev/null", "-C", str(self.path), *args],  # noqa: S607
             input=data, capture_output=True, timeout=60, check=False,
-            env={**held, "GIT_TERMINAL_PROMPT": "0", **WHO, **(env or {})},
+            env={**held, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_REPLACE_OBJECTS": "1", **WHO, **(env or {})},
         )
         if done.returncode:
             raise GitError(done.stderr.decode(errors="replace").strip()[-300:] or args[0])
@@ -96,14 +131,18 @@ class GitRepository:
     @staticmethod
     def _deleted(path: Path) -> list[str]:
         # Sample: Read "old.py" and an empty line. Return old.py. A NUL byte or ../x raises GitError.
-        names = [n for n in path.read_bytes().decode("utf-8", "replace").splitlines() if n]
+        try:
+            names = [n for n in path.read_text(encoding="utf-8").splitlines() if n]
+        except UnicodeDecodeError:
+            raise ChangeRefusedError("The list of deleted files is not UTF-8") from None
         for name in names:
             if not name.isprintable() or {"", ".", ".."} & set(name.split("/")):
-                raise GitError("The list of deleted files has an unsafe path")
+                raise ChangeRefusedError("The list of deleted files has an unsafe path")
         return names
 
     def commit(self, base: str, change: Path, protected: tuple[str, ...], message: str) -> str:
         # Sample: Put change/refund.py on commit C-1. Repeat it. Return the same commit ID. A script keeps mode 755.
+        guards = _guards(protected)
         scripts = {
             os.fsdecode(line.partition(b"\t")[2])
             for line in self._git("ls-tree", "-r", "-z", base).split(b"\0")
@@ -118,20 +157,21 @@ class GitRepository:
                 if name == DELETED:
                     lines += [f"0 {'0' * 40}\t{gone}" for gone in self._deleted(path)]
                     continue
+                if _unsafe(name):
+                    raise ChangeRefusedError("The change has an unsafe path")
                 blob = self._git("hash-object", "-w", "--stdin", data=path.read_bytes())
                 mode = "100755" if name in scripts else "100644"
                 lines.append(f"{mode} {blob.decode().strip()}\t{name}")
             if not lines:
-                raise GitError("The change is empty")
+                raise ChangeRefusedError("The change is empty")
             text = "".join(line + "\0" for line in lines).encode()
             self._git("update-index", "-z", "--index-info", data=text, env=env)
             tree = self._git("write-tree", env=env).decode().strip()
         if tree == self._git("rev-parse", base + "^{tree}").decode().strip():
-            raise GitError("The change has no effect")
-        guarded = [_fold(p.rstrip("/")) for p in protected]
+            raise ChangeRefusedError("The change has no effect")
         for name in sorted(self.changed(base, tree)):
-            if any((_fold(name) + "/").startswith(p + "/") for p in guarded):
-                raise GitError("The change touches a protected path: " + name)
+            if _guarded(name, guards):
+                raise ChangeRefusedError("The change touches a protected path: " + name)
         return self._git("commit-tree", tree, "-p", base, "-m", message).decode().strip()
 
     def merge(self, main: str, commit: str, message: str) -> str:

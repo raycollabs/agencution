@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import tempfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass
@@ -11,11 +12,13 @@ from typing import Any, Protocol
 from agencution.boxes import Actor, BoxSpec, Controller
 from agencution.boxes.controller import ActionDeniedError
 from agencution.contracts.digest import canonical_digest
-from agencution.delivery.git import GitError, GitRepository, PullRequestPort
+from agencution.delivery.git import ChangeRefusedError, GitError, GitRepository, PullRequestPort
 from agencution.records import Execution, Finding, Review
 from agencution.stores import StoreConflictError, utc_now
 
 TEST_SCHEMA = "delivery.test/v1"
+TICKET = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]|\.(?!\.|lock$|$)){0,99}")
+PROTECTED = (".github", "CODEOWNERS", "docs/CODEOWNERS", "**/.gitattributes", "**/.gitmodules")
 
 
 @dataclass(frozen=True)
@@ -43,7 +46,7 @@ class DeliveryFlow:
     def __init__(
         self, controller: Controller, repository: GitRepository, tickets: TicketPort,
         pulls: PullRequestPort, tenant: str, triage: BoxSpec, fix: BoxSpec, test: BoxSpec, *,
-        max_fixes: int = 3, protected: tuple[str, ...] = (".github",),
+        max_fixes: int = 3, protected: tuple[str, ...] = PROTECTED,
         low_risk: Callable[[Path], bool] = lambda change: False,
     ) -> None:
         # Sample: Permit 3 fix boxes and protect .github. A person approves each merge.
@@ -57,7 +60,7 @@ class DeliveryFlow:
         parent: Execution | None, findings: list[Finding], args_digest: str | None = None,
     ) -> Execution:
         # Sample: Run test box 1 again after a crash. Return the stored box and start no second one.
-        with tempfile.TemporaryDirectory(dir=self.controller.staging) as name:
+        with tempfile.TemporaryDirectory(prefix="delivery-", dir=self.controller.staging) as name:
             source = Path(name) / "in"
             self.repository.export(commit, source / "repo")
             (source / "ticket.json").write_text(
@@ -104,7 +107,7 @@ class DeliveryFlow:
         # Sample: Store the text of PAY-101 as a file. Return its SHA-256.
         data = json.dumps(asdict(ticket), sort_keys=True).encode()
         digest = hashlib.sha256(data).hexdigest()
-        with tempfile.TemporaryDirectory(dir=self.controller.staging) as name:
+        with tempfile.TemporaryDirectory(prefix="delivery-", dir=self.controller.staging) as name:
             path = Path(name) / "ticket.json"
             path.write_bytes(data)
             self.controller.artifacts.put(self.tenant, path, digest)
@@ -123,6 +126,8 @@ class DeliveryFlow:
 
     def advance(self, ticket_id: str) -> Stage:
         # Sample: Run PAY-101 to an open PR. Return WAITING_REVIEW. Approve it. Run again. Return MERGED.
+        if not TICKET.fullmatch(ticket_id):
+            raise ValueError("The ticket name is not valid")
         first = self.store.one("execution", self.tenant, workflow_id=self.workflow(ticket_id),
                                kind="delivery.triage")
         ticket, kept = self._ticket(first, ticket_id)
@@ -140,7 +145,7 @@ class DeliveryFlow:
             parent = fix
             if fix.state != "DESTROYED":
                 continue
-            with tempfile.TemporaryDirectory(dir=self.controller.staging) as name:
+            with tempfile.TemporaryDirectory(prefix="delivery-", dir=self.controller.staging) as name:
                 change = Path(name) / "change"
                 change.mkdir()
                 self._change(fix, change)
@@ -148,7 +153,7 @@ class DeliveryFlow:
                     commit = self.repository.commit(
                         base, change, self.protected, f"{ticket.id}: {ticket.title}"
                     )
-                except GitError:
+                except ChangeRefusedError:
                     known += self._findings(fix)
                     continue
                 low_risk = self.low_risk(change)

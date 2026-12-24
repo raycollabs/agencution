@@ -23,7 +23,8 @@ class _Api:
     def __init__(self, url: str, authorization: str) -> None:
         # Sample: Permit https://jira.example and http://127.0.0.1:9000. Refuse http://jira.example.
         parts = urllib.parse.urlsplit(url)
-        if parts.scheme != "https" and parts.hostname not in ("127.0.0.1", "localhost"):
+        local = parts.scheme == "http" and parts.hostname in ("127.0.0.1", "localhost")
+        if parts.scheme != "https" and not local:
             raise ValueError("The connector needs https")
         self.url, self._authorization = url.rstrip("/"), authorization
         self._open = urllib.request.build_opener(_NoRedirect).open
