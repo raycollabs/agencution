@@ -5,7 +5,10 @@ DECLARE role_name TEXT;
 BEGIN
     FOREACH role_name IN ARRAY ARRAY['agencution_reader','agencution_writer','agencution_reviewer'] LOOP
         IF NOT EXISTS (SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = role_name) THEN
-            EXECUTE format('CREATE ROLE %I NOLOGIN', role_name);
+            BEGIN
+                EXECUTE format('CREATE ROLE %I NOLOGIN', role_name);
+            EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL;
+            END;
         END IF;
     END LOOP;
 END $$;
