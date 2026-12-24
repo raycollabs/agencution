@@ -1,0 +1,187 @@
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from agencution.boxes import ActionDeniedError, Actor, BoxSpec
+from agencution.delivery import DeliveryFlow, GitRepository, Ticket
+from agencution.stores import StoreConflictError
+
+IMAGE = "python:3.13.7-slim-bookworm"
+PRIYA = Actor("priya", frozenset({"operator"}), person=True)
+BUG = "rows = []\ndef refund(order, usd):\n    rows.append((order, usd))\n    return len(rows)\n"
+FIXED = "rows = []\ndef refund(order, usd):\n    if (order, usd) not in rows:\n        rows.append((order, usd))\n    return len(rows)\n"
+RUN = """
+import json, pathlib, shutil, subprocess, sys
+shutil.copytree("/in/repo", "/tmp/repo")
+ticket = json.load(open("/in/ticket.json")); out = pathlib.Path("/out")
+def run(*names):
+    done = subprocess.run([sys.executable, "-B", "-m", "unittest", *names], cwd="/tmp/repo", capture_output=True, text=True)
+    (out / "test.log").write_text(done.stderr); return done.returncode == 0
+def save(kind, title, text, data, schema, file, links=()):
+    json.dump({"findings": [{"kind": kind, "title": title, "statement": text, "data": data, "data_schema": schema,
+      "evidence": [{"file": file}], "links": list(links)}]}, open("/out/manifest.json", "w"))
+"""
+TRIAGE = RUN + """
+code = "import refund; refund.refund('PAY-101', 50); assert refund.refund('PAY-101', 50) == 1"
+done = subprocess.run([sys.executable, "-B", "-c", code], cwd="/tmp/repo", capture_output=True, text=True)
+(out / "repro.log").write_text(done.stderr)
+if done.returncode: save("DEFECT", "Refund posts twice", "A retry adds a second row.", {}, "delivery.defect/v1", "repro.log",
+    [{"relation": "ABOUT", "ref": "git:" + ticket["commit"]}])
+else: json.dump({}, open("/out/manifest.json", "w"))
+"""
+FIX = RUN + f"""
+known = json.load(open("/in/findings.json"))
+failed = [f for f in known if f["title"] == "Tests failed"]
+(out / "change/tests").mkdir(parents=True)
+(out / "change/refund.py").write_text({FIXED!r} if failed else {BUG!r} + "# attempt 1\\n")
+(out / "change/tests/test_refund.py").write_text('''import unittest, refund
+class RefundTest(unittest.TestCase):
+    def test_retry_posts_once(self):
+        # Sample: Send refund PAY-101 two times. Check one row.
+        refund.refund("PAY-101", 50)
+        self.assertEqual(refund.refund("PAY-101", 50), 1)
+''')
+save("METRIC", "Tests passed", "All tests passed", {{"passed": True, "commit": ticket["commit"]}}, "delivery.test/v1", "change/refund.py")
+"""
+TEST = RUN + """
+ok = run("discover", "-s", "tests", "-t", ".")
+save("METRIC", "Tests passed" if ok else "Tests failed", (out / "test.log").read_text()[-500:],
+     {"passed": ok, "commit": ticket["commit"]}, "delivery.test/v1", "test.log")
+"""
+
+
+class Tickets:
+    def __init__(self):
+        self.closed = {}
+
+    def read(self, ticket_id):
+        return Ticket(ticket_id, "Refund posts twice", "A retry of PAY-101 posts two refunds.")
+
+    def close(self, ticket_id, key, text):
+        self.closed[key] = text
+
+
+class Pulls:
+    def __init__(self):
+        self.made, self.lose_reply = [], False
+
+    def find(self, branch):
+        return next((f"PR-{n}" for n, b in enumerate(self.made, 1) if b == branch), None)
+
+    def create(self, branch, base, title, body):
+        self.made.append(branch)
+        if self.lose_reply:
+            self.lose_reply = False
+            raise ConnectionError("The reply is lost")
+        return f"PR-{len(self.made)}"
+
+
+def push(repo, name, text):
+    # Sample: Another person adds a file to main.
+    change = repo.path.parent / ("push-" + name.replace("/", "-"))
+    (change / name).parent.mkdir(parents=True)
+    (change / name).write_text(text)
+    commit = repo.commit(repo.head(), change, (), "Add " + name)
+    assert repo.advance_main(commit, repo.head())
+
+
+@pytest.fixture
+def flow(build, tmp_path):
+    seed, bare = tmp_path / "seed", tmp_path / "repo.git"
+    (seed / "tests").mkdir(parents=True)
+    (seed / "refund.py").write_text(BUG)
+    (seed / "tests/__init__.py").write_text("")
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@localhost", "-C", str(seed)]
+    for args in (["init", "-q", "-b", "main"], ["add", "."], ["commit", "-qm", "Start"]):
+        subprocess.run(git + args, check=True, capture_output=True)
+    subprocess.run(["git", "clone", "-q", "--bare", str(seed), str(bare)], check=True, capture_output=True)
+    c = build()
+    object.__setattr__(c.policy, "auto_run_kinds",
+                       frozenset({"delivery.triage", "delivery.fix", "delivery.test"}))
+    object.__setattr__(c.policy, "auto_accept_kinds", frozenset())
+    made = [BoxSpec(image=IMAGE, command=("python", "-c", code)) for code in (TRIAGE, FIX, TEST)]
+    return DeliveryFlow(c, GitRepository(bare), Tickets(), Pulls(), "pay", *made)
+
+
+def kinds(flow):
+    return [r.kind.split(".")[1] for r in flow.store.rows("execution", "pay")]
+
+
+class TestDelivery:
+    def test_ticket_to_merge(self, flow):
+        # Sample: PAY-101 needs two fixes. Check the box order, one PR, one approval, the merge and a closed ticket.
+        stage = flow.advance("PAY-101")
+        assert (stage.state, stage.pull_request) == ("WAITING_REVIEW", "PR-1"), stage
+        assert kinds(flow) == ["triage", "fix", "test", "fix", "test"]
+        assert flow.repository.head() != stage.commit
+        assert flow.advance("PAY-101") == stage and len(kinds(flow)) == 5
+        with pytest.raises(ActionDeniedError):
+            flow.approve("PAY-101", stage.commit, Actor("agent-7", frozenset({"operator"})), "Yes")
+        with pytest.raises(StoreConflictError):
+            flow.approve("PAY-101", "0" * 40, PRIYA, "Yes")
+        flow.approve("PAY-101", stage.commit, PRIYA, "Test and change agree")
+        assert flow.advance("PAY-101").state == "MERGED"
+        assert flow.repository.contains(stage.commit)
+        assert flow.advance("PAY-101").state == "MERGED" and len(flow.tickets.closed) == 1
+        assert flow.controller.runtime.names() == [] and len(kinds(flow)) == 6
+
+    def test_failed_fix_continues(self, flow):
+        # Sample: Fix 1 fails its test. Check that fix 2 sends another change.
+        flow.advance("PAY-101")
+        store = flow.store
+        fixes = store.rows("execution", "pay", kind="delivery.fix")
+        sent = [next(a.digest for a in store.rows("artifact", "pay", execution_id=f.id)
+                     if a.path == "change/refund.py") for f in fixes]
+        results = [f.data["passed"] for box in store.rows("execution", "pay", kind="delivery.test")
+                   for f in store.rows("finding", "pay", execution_id=box.id)]
+        assert len(set(sent)) == 2 and results == [False, True]
+
+    def test_fixer_cannot_pass_itself(self, flow):
+        # Sample: Each fix box says that tests passed. Permit one fix. Check FIX_LIMIT and no PR.
+        flow.max_fixes = 1
+        assert flow.advance("PAY-101").state == "FIX_LIMIT" and flow.pulls.made == []
+
+    def test_main_moved(self, flow):
+        # Sample: After approval main gets a test that fails with the fix. Check MERGE_TEST_FAILED and no merge.
+        stage = flow.advance("PAY-101")
+        flow.approve("PAY-101", stage.commit, PRIYA, "Good")
+        push(flow.repository, "tests/test_new.py",
+             "import unittest\nclass N(unittest.TestCase):\n    def test_n(self):\n        self.fail('no')\n")
+        main = flow.repository.head()
+        assert flow.advance("PAY-101").state == "MERGE_TEST_FAILED"
+        assert flow.repository.head() == main and flow.tickets.closed == {}
+
+    def test_main_moves_during_merge_test(self, flow, monkeypatch):
+        # Sample: Main moves after the merge test. Check a second merge test and both changes on main.
+        stage = flow.advance("PAY-101")
+        flow.approve("PAY-101", stage.commit, PRIYA, "Good")
+        real, left = flow.repository.advance_main, [1]
+
+        def advance(commit, expected):
+            if left:
+                left.pop()
+                push(flow.repository, "notes.txt", "New")
+            return real(commit, expected)
+
+        monkeypatch.setattr(flow.repository, "advance_main", advance)
+        assert flow.advance("PAY-101").state == "MERGED"
+        assert kinds(flow).count("test") == 4
+        target = Path(flow.controller.staging) / "check"
+        flow.repository.export(flow.repository.head(), target)
+        assert (target / "notes.txt").exists() and (target / "refund.py").read_text() == FIXED
+
+    def test_pr_retry(self, flow):
+        # Sample: The PR reply is lost. Run again. Check one PR.
+        flow.pulls.lose_reply = True
+        with pytest.raises(ConnectionError):
+            flow.advance("PAY-101")
+        assert flow.advance("PAY-101").pull_request == "PR-1" and len(flow.pulls.made) == 1
+
+    def test_protected_path(self, flow):
+        # Sample: Protect tests. Each fix changes tests. Check FIX_LIMIT and no test box.
+        flow.protected = ("tests",)
+        assert flow.advance("PAY-101").state == "FIX_LIMIT" and "test" not in kinds(flow)
+

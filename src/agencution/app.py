@@ -1,0 +1,219 @@
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import threading
+import tomllib
+from dataclasses import asdict
+from pathlib import Path
+from typing import IO, Any
+
+from agencution.boxes import Actor, BoxSpec, Controller, DockerRuntime, FolderArtifacts, Policy
+from agencution.dashboard import Dashboard, User
+from agencution.stores import copy_store, open_store
+
+
+class App:
+    def __init__(self, path: Path) -> None:
+        # Sample: Read agencution.toml with store sqlite:work/a.db and template report. Open one controller.
+        with path.open("rb") as handle:
+            data = tomllib.load(handle)
+        self.root = path.resolve().parent
+        self.tenant = str(data["tenant"])
+        self.inputs = (self.root / data.get("inputs", "inputs")).resolve()
+        kind, _, place = str(data["store"]).partition(":")
+        local = kind in ("sqlite", "filesystem")
+        url = f"{kind}:{self.root / place}" if local else str(data["store"])
+        self.specs = {
+            name: BoxSpec(**{**item, "command": tuple(item["command"]),
+                             "allow_hosts": tuple(item.get("allow_hosts", ()))})
+            for name, item in data.get("templates", {}).items()
+        }
+        rules = data.get("policy", {})
+        runtime = data.get("runtime", {})
+        self.controller = Controller(
+            open_store(url), FolderArtifacts(self.root / data.get("artifacts", "work/artifacts")),
+            DockerRuntime(
+                runtime.get("namespace", "agencution"), proxy_image=runtime.get("proxy_image"),
+                private_hosts=tuple(runtime.get("private_hosts", ())),
+            ),
+            self.root / data.get("staging", "work/staging"),
+            Policy(
+                auto_run_kinds=frozenset(rules.get("auto_run", ())),
+                auto_accept_kinds=frozenset(rules.get("auto_accept", ())),
+                max_seconds=rules.get("max_seconds", 3600),
+            ),
+        )
+        self.max_active = int(data.get("max_active", 2))
+        self.users = [
+            User(u["id"], u["token_sha256"], frozenset(u.get("tenants", [self.tenant])),
+                 frozenset(u.get("roles", ())))
+            for u in data.get("users", ())
+        ]
+
+    def request(self, template: str, source: str, goal: str, key: str | None, actor: str) -> dict[str, Any]:
+        # Sample: Request template report with input march. The input ../x raises ValueError.
+        folder = (self.inputs / source).resolve()
+        if folder == self.inputs or not folder.is_relative_to(self.inputs) or not folder.is_dir():
+            raise ValueError("The input folder is not permitted")
+        if template not in self.specs:
+            raise ValueError("The template is unknown")
+        row = self.controller.request(
+            tenant=self.tenant, kind=template, goal=goal, spec=self.specs[template],
+            source=folder, actor=Actor(actor), request_key=key,
+        )
+        return self.status(row.id)
+
+    def status(self, execution_id: str) -> dict[str, Any]:
+        # Sample: Read E-1. Return its state, reason and finding IDs.
+        row = self.controller.get(self.tenant, execution_id)
+        found = self.controller.store.rows("finding", self.tenant, execution_id=row.id)
+        return {"id": row.id, "state": row.state, "reason": row.reason_code,
+                "findings": [f.id for f in found]}
+
+    def search(self, text: str, limit: int = 10) -> list[dict[str, Any]]:
+        # Sample: Search "refund". Return findings with score and sources.
+        store = self.controller.store
+        return [
+            {"score": hit.score, "finding": asdict(hit.finding),
+             "evidence": [asdict(e) for e in store.rows("evidence", self.tenant, finding_id=hit.finding.id)]}
+            for hit in store.search(self.tenant, text, limit=limit)
+        ]
+
+    def work(self, stop: threading.Event) -> None:
+        # Sample: Recover old boxes. Then run approved boxes until the stop signal.
+        while not stop.is_set():
+            try:
+                self.controller.recover()
+                self.controller.run_all(self.max_active)
+            except Exception as error:
+                print("Worker error: " + type(error).__name__, file=sys.stderr)
+            stop.wait(1)
+
+
+TEXT = {"type": "string", "minLength": 1, "maxLength": 1000}
+TOOLS: dict[str, tuple[str, dict[str, Any], list[str]]] = {
+    "request_box": ("Request a box from an approved template.",
+                    {"template": TEXT, "input": TEXT, "goal": TEXT, "request_key": TEXT},
+                    ["template", "input", "goal", "request_key"]),
+    "box_status": ("Read the state and finding IDs of a box.", {"id": TEXT}, ["id"]),
+    "search_findings": ("Search findings with their sources.", {"text": TEXT}, ["text"]),
+}
+
+
+def handle(app: App, message: dict[str, Any]) -> dict[str, Any] | None:
+    # Sample: Call tool approve. Return an error, because no tool can approve.
+    if "id" not in message:
+        return None
+    method, params = message.get("method"), message.get("params") or {}
+    reply: dict[str, Any] = {"jsonrpc": "2.0", "id": message["id"]}
+    if method == "initialize":
+        return {**reply, "result": {
+            "protocolVersion": params.get("protocolVersion", "2025-06-18"),
+            "capabilities": {"tools": {}}, "serverInfo": {"name": "agencution", "version": "0.2.0"}}}
+    if method == "ping":
+        return {**reply, "result": {}}
+    if method == "tools/list":
+        return {**reply, "result": {"tools": [
+            {"name": name, "description": text, "inputSchema": {
+                "type": "object", "properties": fields, "required": need, "additionalProperties": False}}
+            for name, (text, fields, need) in TOOLS.items()]}}
+    if method != "tools/call":
+        return {**reply, "error": {"code": -32601, "message": "Unknown method"}}
+    name, args = params.get("name"), params.get("arguments") or {}
+    try:
+        if name not in TOOLS or set(args) != set(TOOLS[name][2]) or not all(
+            isinstance(v, str) and 0 < len(v) <= 1000 for v in args.values()
+        ):
+            raise ValueError("Unknown tool or wrong arguments")
+        result: Any
+        if name == "request_box":
+            result = app.request(args["template"], args["input"], args["goal"], args["request_key"], "mcp-agent")
+        elif name == "box_status":
+            result = app.status(args["id"])
+        else:
+            result = app.search(args["text"])
+        body = {"content": [{"type": "text", "text": json.dumps(result)}], "isError": False}
+    except Exception as error:
+        text = str(error) if isinstance(error, ValueError) else type(error).__name__
+        body = {"content": [{"type": "text", "text": text}], "isError": True}
+    return {**reply, "result": body}
+
+
+def serve_mcp(app: App, source: IO[str], target: IO[str]) -> None:
+    # Sample: Read one JSON line for each message. A damaged line gives error -32700.
+    for line in source:
+        try:
+            message = json.loads(line)
+            reply = handle(app, message) if isinstance(message, dict) else None
+        except json.JSONDecodeError:
+            reply = {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Invalid JSON"}}
+        if reply is not None:
+            target.write(json.dumps(reply) + "\n")
+            target.flush()
+
+
+def main(argv: list[str] | None = None) -> int:
+    # Sample: Run "agencution run report march --goal Check". Print state DESTROYED and the finding IDs.
+    parser = argparse.ArgumentParser(prog="agencution")
+    parser.add_argument("--config", type=Path, default=Path("agencution.toml"))
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run")
+    run.add_argument("template")
+    run.add_argument("input")
+    run.add_argument("--goal", required=True)
+    run.add_argument("--key")
+    find = commands.add_parser("search")
+    find.add_argument("text")
+    serve = commands.add_parser("serve")
+    serve.add_argument("--port", type=int, default=8470)
+    serve.add_argument("--mcp", action="store_true")
+    copy = commands.add_parser("copy")
+    copy.add_argument("source")
+    copy.add_argument("target")
+    args = parser.parse_args(argv)
+    if args.command == "copy":
+        left, right = open_store(args.source), open_store(args.target, migrate=True)
+        try:
+            print(json.dumps(copy_store(left, right)))
+        finally:
+            left.close()
+            right.close()
+        return 0
+    app = App(args.config)
+    try:
+        if args.command == "search":
+            print(json.dumps(app.search(args.text), indent=1))
+            return 0
+        if args.command == "run":
+            app.controller.recover()
+            held = app.request(args.template, args.input, args.goal, args.key, "cli")
+            app.controller.run(app.controller.get(app.tenant, held["id"]))
+            result = app.status(held["id"])
+            print(json.dumps(result, indent=1))
+            return 0 if result["state"] in ("DESTROYED", "REQUESTED") else 1
+        stop = threading.Event()
+        worker = threading.Thread(target=app.work, args=(stop,))
+        board = Dashboard(app.controller, app.users, port=args.port)
+        worker.start()
+        board.start()
+        print("Dashboard: " + board.url, file=sys.stderr, flush=True)
+        try:
+            if args.mcp:
+                serve_mcp(app, sys.stdin, sys.stdout)
+            else:
+                threading.Event().wait()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            stop.set()
+            worker.join()
+            board.close()
+        return 0
+    finally:
+        app.controller.store.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

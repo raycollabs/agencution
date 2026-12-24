@@ -1,0 +1,3 @@
+Alex Sample
+Role: Data Engineer at Northwind, 2015 to 2018
+Role: Platform Architect at Contoso, 2019 to present

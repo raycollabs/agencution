@@ -1,0 +1,443 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import secrets
+import shutil
+import threading
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from agencution.boxes.artifacts import FolderArtifacts
+from agencution.boxes.docker import (
+    BoxGoneError,
+    DockerRuntime,
+    OutputRefusedError,
+    RuntimeUnavailableError,
+)
+from agencution.boxes.spec import BoxSpec, folder_digest
+from agencution.boxes.submit import SECRETS, ManifestError, submit
+from agencution.contracts.digest import canonical_digest
+from agencution.records import Execution, ExecutionEvent, Review
+from agencution.stores import (
+    Insert,
+    SqlStore,
+    StoreConflictError,
+    StoreUnavailableError,
+    Update,
+    utc_now,
+)
+from agencution.stores.base import Operation
+
+ENDED = ("DESTROYED", "FAILED", "CANCELLED", "LOST")
+ACTIVE = ("RUNNING", "SUBMITTING", "SUBMITTED", "HOLD")
+
+
+class ActionDeniedError(PermissionError):
+    pass
+
+
+class StaleContinuationError(RuntimeError):
+    pass
+
+
+@dataclass(frozen=True)
+class Actor:
+    id: str
+    roles: frozenset[str] = frozenset()
+    person: bool = False
+
+
+@dataclass(frozen=True)
+class Policy:
+    name: str = "policy/v1"
+    auto_run_kinds: frozenset[str] = frozenset()
+    auto_accept_kinds: frozenset[str] = frozenset()
+    max_seconds: int = 3600
+    hold_seconds: int = 86_400
+
+
+def _later(seconds: float) -> str:
+    # Sample: Add 30 s to the present time. Return a UTC text.
+    moment = datetime.now(UTC) + timedelta(seconds=seconds)
+    return moment.isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+class Controller:
+    def __init__(
+        self, store: SqlStore, artifacts: FolderArtifacts, runtime: DockerRuntime,
+        staging: str | Path, policy: Policy, *, name: str = "", lease_seconds: float = 30,
+    ) -> None:
+        # Sample: Make controller C-1 with a lease of 30 s. It renews each lease while a box runs.
+        self.store, self.artifacts, self.runtime = store, artifacts, runtime
+        self.staging, self.policy = Path(staging).resolve(), policy
+        self.name = name or "controller-" + secrets.token_hex(4)
+        self.lease_seconds = lease_seconds
+        self.staging.mkdir(parents=True, exist_ok=True)
+        self.mine: set[tuple[str, str]] = set()
+
+    def _folder(self, tenant: str, execution_id: str) -> Path:
+        # Sample: Box E-1 of oil and box E-1 of gas have separate folders.
+        text = canonical_digest([tenant, execution_id])
+        return self.staging / text[:32]
+
+    def _event(
+        self, tenant: str, execution_id: str, event_type: str, state: str | None, actor: str,
+        reason: str | None = None, note: str | None = None, output_digest: str | None = None,
+    ) -> Insert:
+        last = self.store.rows(
+            "execution_event", tenant, execution_id=execution_id, newest=True, limit=1
+        )
+        return Insert(ExecutionEvent(
+            tenant=tenant, execution_id=execution_id, seq=last[0].seq + 1 if last else 1,
+            event_type=event_type, state=state, actor=actor, reason_code=reason,
+            note=note, output_digest=output_digest, created_at=utc_now(),
+        ))
+
+    def _move(
+        self, row: Execution, state: str, actor: str, reason: str | None = None,
+        note: str | None = None, output_digest: str | None = None, **changes: Any,
+    ) -> tuple[Operation, ...]:
+        # Sample: Move E-1 from RUNNING to SUBMITTING. Another controller took it. The write conflicts.
+        if state in ENDED:
+            changes["ended_at"] = utc_now()
+        return (
+            Update(
+                "execution", (row.tenant, row.id),
+                {"state": state, "reason_code": reason, **changes},
+                {"state": row.state, "generation": row.generation},
+            ),
+            self._event(row.tenant, row.id, "STATE", state, actor, reason, note, output_digest),
+        )
+
+    def get(self, tenant: str, execution_id: str) -> Execution:
+        row = self.store.one("execution", tenant, id=execution_id)
+        if row is None:
+            raise KeyError(execution_id)
+        return row  # type: ignore[no-any-return]
+
+    def request(
+        self, *, tenant: str, kind: str, goal: str, spec: BoxSpec, source: Path, actor: Actor,
+        workflow_id: str | None = None, parent_id: str | None = None, request_key: str | None = None,
+        code_version: str | None = None,
+    ) -> Execution:
+        # Sample: Request box E-1 with key K-1 two times. Return the same box. Copy its input one time.
+        if spec.seconds > self.policy.max_seconds:
+            raise ActionDeniedError("The box needs more time than the policy permits")
+        text = canonical_digest([tenant, request_key]) if request_key else secrets.token_hex(32)
+        execution_id = "E-" + text[:20]
+        held = self.store.one("execution", tenant, id=execution_id)
+        if held is not None:
+            if (held.spec_digest, held.input_digest) != (spec.digest, folder_digest(source)):
+                raise StoreConflictError("The request key has another box spec or input")
+            return held  # type: ignore[no-any-return]
+        folder = self._folder(tenant, execution_id)
+        shutil.rmtree(folder, ignore_errors=True)
+        folder_digest(source)
+        shutil.copytree(source, folder / "in")
+        (folder / "spec.json").write_text(json.dumps(asdict(spec)), encoding="utf-8")
+        parent = self.get(tenant, parent_id) if parent_id else None
+        state = "APPROVED" if kind in self.policy.auto_run_kinds else "REQUESTED"
+        row = Execution(
+            tenant=tenant, id=execution_id,
+            workflow_id=workflow_id or (parent.workflow_id if parent else "W-" + execution_id[2:]),
+            parent_id=parent_id, kind=kind, goal=goal, state=state,
+            attempt=parent.attempt + 1 if parent and parent.kind == kind else 1,
+            spec_digest=spec.digest, input_digest=folder_digest(folder / "in"),
+            code_version=code_version, created_at=utc_now(),
+        )
+        reason = self.policy.name if state == "APPROVED" else None
+        self.store.write(
+            Insert(row), self._event(tenant, execution_id, "REQUESTED", state, actor.id, reason)
+        )
+        return row
+
+    @staticmethod
+    def request_digest(row: Execution) -> str:
+        # Sample: Show this digest to the operator. Another input gives another digest.
+        return canonical_digest([row.spec_digest, row.input_digest])
+
+    def _operator(self, actor: Actor, note: str) -> None:
+        if not actor.person or "operator" not in actor.roles:
+            raise ActionDeniedError("This action needs a person with the operator role")
+        if not note.strip() or len(note) > 1000:
+            raise ValueError("This action needs a reason of 1 to 1000 characters")
+
+    def approve(self, tenant: str, execution_id: str, digest: str, actor: Actor, note: str) -> None:
+        # Sample: Priya approves the exact digest of E-1. The requester cannot approve it.
+        self._operator(actor, note)
+        row = self.get(tenant, execution_id)
+        first = self.store.one("execution_event", tenant, execution_id=execution_id, seq=1)
+        if first is None or first.actor == actor.id:
+            raise ActionDeniedError("The requester cannot approve this box")
+        if row.state != "REQUESTED" or digest != self.request_digest(row):
+            raise StoreConflictError("The box changed after this page was read")
+        self.store.write(*self._move(row, "APPROVED", actor.id, "APPROVED_BY_PERSON", note))
+
+    def stop(self, tenant: str, execution_id: str, actor: Actor, note: str) -> None:
+        # Sample: Priya stops E-1 or discards its HOLD. Check CANCELLED and one event with the reason.
+        self._operator(actor, note)
+        row = self.get(tenant, execution_id)
+        if row.state in (*ENDED, "SUBMITTED"):
+            raise StoreConflictError("The box already ended")
+        self.store.write(*self._move(row, "CANCELLED", actor.id, "STOPPED_BY_PERSON", note))
+        if (tenant, execution_id) not in self.mine:
+            self._clean(row)
+
+    def extend(self, tenant: str, execution_id: str, seconds: int, actor: Actor, note: str) -> None:
+        # Sample: Box E-1 has 60 s. Priya adds 120 s. A total above the policy limit is refused.
+        self._operator(actor, note)
+        row = self.get(tenant, execution_id)
+        spec = self._folder(tenant, execution_id) / "spec.json"
+        if row.state != "RUNNING" or not spec.is_file():
+            raise StoreConflictError("Only a running box of this controller can get more time")
+        base = json.loads(spec.read_text(encoding="utf-8"))["seconds"]
+        if seconds < 1 or base + self.added(row) + seconds > self.policy.max_seconds:
+            raise ActionDeniedError("The policy does not permit this time")
+        self.store.write(
+            Update("execution", (tenant, execution_id), {"reason_code": "EXTENDED"},
+                   {"state": "RUNNING", "generation": row.generation}),
+            self._event(tenant, execution_id, "EXTENDED", None, actor.id, f"ADD_{seconds}", note),
+        )
+
+    def added(self, row: Execution) -> int:
+        # Sample: E-1 has two events ADD_60 and ADD_120. Return 180.
+        found = self.store.rows(
+            "execution_event", row.tenant, execution_id=row.id, event_type="EXTENDED"
+        )
+        return sum(int(e.reason_code.removeprefix("ADD_")) for e in found)
+
+    def dead_letters(self, tenant: str) -> list[Execution]:
+        # Sample: E-1 failed and E-2 is its retry. E-3 is lost. Return E-3 only.
+        ended = self.store.rows("execution", tenant, state=("FAILED", "LOST"), newest=True, limit=1000)
+        return [
+            row for row in ended
+            if not any(child.kind == row.kind for child in
+                       self.store.rows("execution", tenant, parent_id=row.id, limit=100))
+        ]
+
+    def _clean(self, row: Execution) -> None:
+        # Sample: Remove the container and the staging folder of E-1.
+        self.runtime.destroy(self.runtime.name(row.tenant, row.id))
+        shutil.rmtree(self._folder(row.tenant, row.id), ignore_errors=True)
+
+    def claim(
+        self, tenant: str | None = None, execution_id: str | None = None
+    ) -> Execution | None:
+        # Sample: Two controllers claim E-1. One gets it. The other one gets None.
+        for owner in [tenant] if tenant else self.store.tenants():
+            only: dict[str, Any] = {"id": execution_id} if execution_id else {}
+            for row in self.store.rows("execution", owner, state="APPROVED", limit=50, **only):
+                if not (self._folder(owner, row.id) / "spec.json").is_file():
+                    continue
+                changes = {
+                    "owner": self.name, "generation": row.generation + 1,
+                    "lease_until": _later(self.lease_seconds), "started_at": utc_now(),
+                }
+                self.mine.add((owner, row.id))
+                try:
+                    self.store.write(*self._move(row, "RUNNING", self.name, **changes))
+                    return self.get(owner, row.id)
+                except StoreConflictError:
+                    self.mine.discard((owner, row.id))
+        return None
+
+    def _beat(
+        self, row: Execution, stop: threading.Event, done: threading.Event, more: list[int]
+    ) -> None:
+        # Sample: A person cancels E-1. The next beat conflicts and sets the stop flag.
+        good = datetime.now(UTC)
+        while not done.wait(min(1.0, self.lease_seconds / 4)):
+            try:
+                self.store.write(Update(
+                    "execution", (row.tenant, row.id),
+                    {"lease_until": _later(self.lease_seconds)},
+                    {"state": "RUNNING", "generation": row.generation},
+                ))
+                good = datetime.now(UTC)
+                more[0] = self.added(row)
+            except StoreConflictError:
+                stop.set()
+                return
+            except StoreUnavailableError:
+                if (datetime.now(UTC) - good).total_seconds() > self.lease_seconds * 0.8:
+                    stop.set()
+                    return
+
+    def execute(self, row: Execution) -> str:
+        # Sample: Run E-1, submit its findings, and destroy the box. Return DESTROYED.
+        try:
+            return self._execute(row)
+        except StoreConflictError:
+            state = self.get(row.tenant, row.id).state
+            if state in ENDED:
+                self._clean(row)
+            return state
+        except (StoreUnavailableError, RuntimeUnavailableError):
+            return "WAITING"
+        finally:
+            self.mine.discard((row.tenant, row.id))
+
+    def _execute(self, row: Execution) -> str:
+        folder = self._folder(row.tenant, row.id)
+        name = self.runtime.name(row.tenant, row.id)
+        raw = json.loads((folder / "spec.json").read_text(encoding="utf-8"))
+        raw["command"], raw["allow_hosts"] = tuple(raw["command"]), tuple(raw["allow_hosts"])
+        spec = BoxSpec(**raw)
+        if (spec.digest, folder_digest(folder / "in")) != (row.spec_digest, row.input_digest):
+            return self._fail(row, "INPUT_CHANGED")
+        stop, done, more = threading.Event(), threading.Event(), [0]
+        beat = threading.Thread(target=self._beat, args=(row, stop, done, more), daemon=True)
+        beat.start()
+        try:
+            try:
+                self.runtime.start(row.tenant, row.id, spec, folder / "in")
+            except (RuntimeUnavailableError, ValueError) as error:
+                return self._fail(row, "START_FAILED", str(error))
+            result = self.runtime.run(name, spec, stop, lambda: more[0])
+            log = result.log.decode(errors="replace")
+            for pattern in SECRETS:
+                log = pattern.sub(b"[REDACTED]", log.encode()).decode(errors="replace")
+            if result.reason or result.exit_code:
+                return self._fail(row, result.reason or f"EXIT_{result.exit_code}", log)
+            shutil.rmtree(folder / "part", ignore_errors=True)
+            try:
+                self.runtime.collect(name, spec, folder / "part")
+            except (BoxGoneError, OutputRefusedError) as error:
+                return self._fail(row, "OUTPUT_REFUSED", str(error))
+            (folder / "part").replace(folder / "out")
+        finally:
+            done.set()
+            beat.join()
+        self.store.write(*self._move(row, "SUBMITTING", self.name))
+        return self.finish(self.get(row.tenant, row.id))
+
+    def _fail(self, row: Execution, reason: str, log: str = "") -> str:
+        # Sample: The command returns 3. Check FAILED, reason EXIT_3, the log end, and no container.
+        digest = hashlib.sha256(log.encode()).hexdigest() if log else None
+        note = log.strip().replace("\0", "")[-900:] or None
+        self.store.write(*self._move(row, "FAILED", self.name, reason, note, digest))
+        self._clean(row)
+        return "FAILED"
+
+    def finish(self, row: Execution) -> str:
+        # Sample: The artifact folder is full. Check HOLD. Free space. Finish again. Check DESTROYED.
+        try:
+            submission = submit(
+                self.store, self.artifacts, row, self._folder(row.tenant, row.id) / "out",
+                self._move(row, "SUBMITTED", self.name),
+            )
+        except (ManifestError, OSError) as error:
+            reason = "MANIFEST_REFUSED" if isinstance(error, ManifestError) else "STORAGE_ERROR"
+            if row.state != "HOLD":
+                note = str(error)[:900] if reason == "MANIFEST_REFUSED" else type(error).__name__
+                self.store.write(*self._move(row, "HOLD", self.name, reason, note))
+            return "HOLD"
+        self._auto_accept(row, submission.id)
+        return self._destroy(self.get(row.tenant, row.id))
+
+    def _auto_accept(self, row: Execution, submission_id: str) -> None:
+        # Sample: Policy accepts METRIC findings. Check one review by policy/v1. A FACT stays PROPOSED.
+        for kind in sorted(self.policy.auto_accept_kinds):
+            for item in self.store.rows(
+                "finding", row.tenant, submission_id=submission_id, kind=kind, status="PROPOSED"
+            ):
+                self.store.review(Review(
+                    tenant=row.tenant, id="R-" + item.id[2:], finding_id=item.id,
+                    finding_digest=item.digest, decision="ACCEPTED", reviewer=self.policy.name,
+                    reason="Automatic kind " + kind, created_at=utc_now(),
+                ))
+
+    def _destroy(self, row: Execution) -> str:
+        self._clean(row)
+        self.store.write(*self._move(row, "DESTROYED", self.name))
+        return "DESTROYED"
+
+    def recover(self) -> dict[str, str]:
+        # Sample: Controller 1 stopped with 3 boxes. Controller 2 ends each one. Return 3 states.
+        result, known = {}, set()
+        for tenant in self.store.tenants():
+            for row in self.store.rows("execution", tenant, state=ACTIVE, limit=100_000):
+                known.add(self.runtime.name(tenant, row.id))
+                if (tenant, row.id) in self.mine or (row.lease_until or "") > utc_now():
+                    continue
+                try:
+                    result[row.id] = self._recover(row)
+                except StoreConflictError:
+                    result[row.id] = self.get(tenant, row.id).state
+        for name in self.runtime.names():
+            if name not in known and not any(
+                name == self.runtime.name(t, e) for t, e in list(self.mine)
+            ):
+                self.runtime.destroy(name)
+        return result
+
+    def _recover(self, row: Execution) -> str:
+        # Sample: E-1 is SUBMITTED. Destroy it. E-2 is RUNNING with no controller. Mark it LOST.
+        held = (self._folder(row.tenant, row.id) / "out").is_dir()
+        if row.state == "SUBMITTED":
+            submission = self.store.one("submission", row.tenant, execution_id=row.id)
+            if submission is not None:
+                self._auto_accept(row, submission.id)
+            return self._destroy(row)
+        if row.state in ("SUBMITTING", "HOLD") and held:
+            events = self.store.rows(
+                "execution_event", row.tenant, execution_id=row.id, state="HOLD", limit=1
+            )
+            if events and _later(-self.policy.hold_seconds) > events[0].created_at:
+                self.store.write(*self._move(row, "FAILED", self.name, "HOLD_EXPIRED"))
+                self._clean(row)
+                return "FAILED"
+            return self.finish(row)
+        self.store.write(*self._move(row, "LOST", self.name, "CONTROLLER_LOST"))
+        self._clean(row)
+        return "LOST"
+
+    def retry(self, tenant: str, execution_id: str, source: Path, spec: BoxSpec) -> Execution:
+        # Sample: E-1 is LOST. Request attempt 2 two times. Return one new box with parent E-1.
+        row = self.get(tenant, execution_id)
+        if row.state not in ("LOST", "FAILED"):
+            raise StoreConflictError("Only a LOST or FAILED box can have a retry")
+        return self.request(
+            tenant=tenant, kind=row.kind, goal=row.goal, spec=spec, source=source,
+            actor=Actor(self.name), parent_id=row.id, request_key="retry:" + row.id,
+        )
+
+    def run(self, row: Execution) -> str:
+        # Sample: Run E-1 only. Box E-2 also waits. Check that E-2 stays APPROVED.
+        held = self.claim(row.tenant, row.id)
+        return self.execute(held) if held else self.get(row.tenant, row.id).state
+
+    def run_all(self, max_active: int = 4) -> dict[str, str]:
+        # Sample: Run 200 approved boxes with a limit of 8. Never hold more than 8 boxes.
+        result: dict[str, str] = {}
+        active: dict[Future[str], str] = {}
+        with ThreadPoolExecutor(max_active) as pool:
+            while True:
+                while len(active) < max_active and (row := self.claim()) is not None:
+                    active[pool.submit(self.execute, row)] = row.id
+                if not active:
+                    return result
+                for item in wait(active, return_when=FIRST_COMPLETED).done:
+                    result[active.pop(item)] = item.result()
+
+    def continuation(
+        self, tenant: str, workflow_id: str, plan_revision: int, input_digest: str
+    ) -> dict[str, Any] | None:
+        # Sample: Box 1 did partitions 1 to 12. Return next action 13. A new input raises StaleContinuationError.
+        found = self.store.rows(
+            "continuation", tenant, workflow_id=workflow_id, newest=True, limit=1
+        )
+        if not found:
+            return None
+        last = found[0]
+        if (last.plan_revision, last.input_digest) != (plan_revision, input_digest):
+            raise StaleContinuationError("The plan or the input changed")
+        accepted = [
+            row for box in self.store.rows("execution", tenant, workflow_id=workflow_id)
+            for row in self.store.rows("finding", tenant, execution_id=box.id, status="ACCEPTED")
+        ]
+        return {"continuation": last, "findings": accepted}

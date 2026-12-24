@@ -1,0 +1,50 @@
+# Agencution
+
+Agencution runs agent work in disposable boxes. A box reads a fixed input, does one job, submits findings and files, and is then destroyed. The findings stay in a store that people and other modules can search.
+
+Status: alpha. No package is released yet.
+
+## What it does
+
+| Part | Job |
+|---|---|
+| `agencution.turns`, `agencution.tools` | Count turns, stop loops, and check each tool call against a grant. |
+| `agencution.boxes` | Run a command in a Docker container with no network by default. |
+| `agencution.stores` | Keep records in files, SQLite or PostgreSQL. |
+| `agencution.dashboard` | Show boxes. Let an operator approve, stop, add time, accept and refuse with a reason. List failed boxes that have no retry. |
+| `agencution.delivery` | Move a ticket through fix, test, review, merge test and merge. Connect to Jira and GitHub. |
+
+## Quick start
+
+You need Python 3.11 or later, and Docker with Linux containers.
+
+    docker pull python:3.13.7-slim-bookworm
+    pip install -e .
+    cd examples/quickstart
+    agencution run career cvs --goal "Build a profile"
+    agencution search Architect
+
+The first command prints the state `DESTROYED` and the finding IDs. The box is gone, and its findings are in `work/agencution.db`.
+
+To run the worker and the dashboard, use `agencution serve`. To give an agent three MCP tools, use `agencution serve --mcp`. No MCP tool can approve a box.
+
+## What a box writes
+
+A box writes files to `/out`. One of them is `manifest.json`:
+
+    {"findings": [{"kind": "DEFECT", "title": "Refund posts twice",
+      "statement": "Order PAY-101 has two refund rows.",
+      "evidence": [{"file": "test.log", "locator": {"line": 42}}]}]}
+
+The controller checks this file and adds the records in one transaction. The box has no database password.
+
+## Documents
+
+- [Records and shared table access](docs/records.md)
+- [Box safety and its limits](docs/sandbox.md)
+- [Turn and tool contracts](docs/design.md)
+- [Tests](docs/testing/boxes.md)
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).

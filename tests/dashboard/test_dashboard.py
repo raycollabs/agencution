@@ -1,0 +1,126 @@
+from __future__ import annotations
+
+import hashlib
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import pytest
+
+from agencution.boxes import Actor, BoxSpec
+from agencution.dashboard import Dashboard, User
+
+CODE = """
+import json
+json.dump({"findings": [
+ {"key": "a", "kind": "RISK", "title": "<script>alert(1)</script>", "statement": "Refund risk"},
+ {"key": "b", "kind": "RISK", "title": "Salary list", "statement": "Private pay", "sensitivity": "RESTRICTED"}]},
+ open("/out/manifest.json", "w"))
+"""
+
+
+class Client:
+    def __init__(self, url, token):
+        self.url, self.cookie, self.page = url, "", ""
+        assert self.post("login", token=token) == 303
+
+    def send(self, path, data=None, **headers):
+        request = urllib.request.Request(self.url + path, data=data, headers={
+            "Cookie": self.cookie, "Origin": self.url, **headers})
+        opener = urllib.request.build_opener(NoRedirect)
+        try:
+            with opener.open(request, timeout=10) as reply:
+                code, self.page, self.headers = reply.status, reply.read().decode(), reply.headers
+        except urllib.error.HTTPError as error:
+            code, self.page, self.headers = error.code, error.read().decode(), error.headers
+        if value := self.headers.get("Set-Cookie"):
+            self.cookie = value.split(";")[0]
+        return code
+
+    def get(self, path, **headers):
+        return self.send(path, **headers)
+
+    def post(self, action, *, origin=None, **form):
+        extra = {"Origin": origin} if origin else {}
+        return self.send("/" + action, urllib.parse.urlencode(form).encode(), **extra)
+
+    def form(self, action):
+        # Sample: Read the hidden fields of the form for approve.
+        text = re.search(rf"action=/{action}>(.*?)</form>", self.page).group(1)
+        return dict(re.findall(r"name=(\w+) value='([^']*)'", text))
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+@pytest.fixture
+def world(build, tmp_path):
+    # Sample: Start the dashboard with viewer sam, operator priya and gas operator lee. Box E-1 of oil waits.
+    c = build()
+    (tmp_path / "in").mkdir()
+    row = c.request(tenant="oil", kind="release", goal="Check risk", source=tmp_path / "in",
+                    actor=Actor("agent-7"),
+                    spec=BoxSpec(image="python:3.13.7-slim-bookworm", command=("python", "-c", CODE)))
+    users = [User(n, hashlib.sha256(("token-" + n).encode()).hexdigest(), frozenset({t}), frozenset(r))
+             for n, t, r in (("sam", "oil", ()), ("priya", "oil", ("operator",)), ("lee", "gas", ("operator",)))]
+    app = Dashboard(c, users)
+    app.start()
+    yield c, row, app, lambda name: Client(app.url, "token-" + name)
+    app.close()
+
+
+class TestDashboard:
+    def test_roles_and_audit(self, world):
+        # Sample: Sam sees no stop button and gets 403. Priya stops E-1. Check one event with her name and reason.
+        c, row, app, client = world
+        page = f"/box?tenant=oil&id={row.id}"
+        priya, sam = client("priya"), client("sam")
+        assert sam.get(page) == 200 and "action=/stop" not in sam.page
+        priya.get(page)
+        stolen = priya.form("stop")
+        assert sam.post("stop", **stolen, note="x") == 403
+        own = {**stolen, "csrf": next(s.csrf for s in app.sessions.values() if s.user.id == "sam")}
+        assert sam.post("stop", **own, note="x") == 403
+        assert priya.post("stop", **stolen, note="Wrong input") == 303
+        event = c.store.rows("execution_event", "oil")[-1]
+        assert (event.state, event.actor, event.note) == ("CANCELLED", "priya", "Wrong input")
+
+    def test_approve_run_and_review(self, world):
+        # Sample: Priya approves E-1. It runs. She accepts one finding. The restricted text stays hidden.
+        c, row, _, client = world
+        priya, page = client("priya"), f"/box?tenant=oil&id={row.id}"
+        priya.get(page)
+        assert priya.post("approve", **{**priya.form("approve"), "digest": "0" * 64}, note="Yes") == 409
+        priya.get(page)
+        assert priya.post("approve", **priya.form("approve"), note="Reviewed") == 303
+        assert c.run_all() == {row.id: "DESTROYED"}
+        priya.get(page)
+        assert "<script>alert" not in priya.page and "&lt;script&gt;" in priya.page
+        assert "Salary" not in priya.page and "Restricted finding" in priya.page
+        assert priya.post("accept", **priya.form("accept"), note="Agreed") == 303
+        review = c.store.rows("review", "oil")[0]
+        assert (review.reviewer, review.decision, review.reason) == ("priya", "ACCEPTED", "Agreed")
+        assert priya.get("/search?tenant=oil&q=refund") == 200 and "Refund risk" in priya.page
+        assert priya.get("/search?tenant=oil&q=salary") == 200 and "Private pay" not in priya.page
+
+    def test_other_tenant_hidden(self, world):
+        # Sample: Lee of gas opens the oil box by its address. Check 404.
+        _, row, _, client = world
+        assert client("lee").get(f"/box?tenant=oil&id={row.id}") == 404
+
+    def test_web_attacks(self, world):
+        # Sample: Send another origin, no csrf value, another host, a bad token and no cookie. Check refusals.
+        _, row, app, client = world
+        priya = client("priya")
+        priya.get(f"/box?tenant=oil&id={row.id}")
+        form = priya.form("stop")
+        assert priya.post("stop", origin="http://evil.example", **form, note="x") == 403
+        assert priya.post("stop", **{**form, "csrf": ""}, note="x") == 403
+        assert priya.get("/", Host="evil.example") == 403
+        priya.cookie = ""
+        assert priya.get("/") == 401 and priya.post("login", token="bad") == 403
+        with pytest.raises(ValueError):
+            Dashboard(app.controller, [], host="0.0.0.0")

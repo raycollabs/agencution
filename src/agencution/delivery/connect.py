@@ -1,0 +1,92 @@
+from __future__ import annotations
+
+import base64
+import json
+import urllib.parse
+import urllib.request
+from typing import Any
+
+from agencution.delivery.flow import Ticket
+
+
+class ConnectorError(RuntimeError):
+    pass
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *_: Any) -> None:
+        # Sample: The server sends 302 to another host. Raise ConnectorError. Send no token there.
+        return None
+
+
+class _Api:
+    def __init__(self, url: str, authorization: str) -> None:
+        # Sample: Permit https://jira.example and http://127.0.0.1:9000. Refuse http://jira.example.
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme != "https" and parts.hostname not in ("127.0.0.1", "localhost"):
+            raise ValueError("The connector needs https")
+        self.url, self._authorization = url.rstrip("/"), authorization
+        self._open = urllib.request.build_opener(_NoRedirect).open
+
+    def call(self, method: str, path: str, body: Any = None) -> Any:
+        # Sample: The server answers 500. Raise ConnectorError with the status and no token.
+        request = urllib.request.Request(  # noqa: S310
+            self.url + path, method=method,
+            data=None if body is None else json.dumps(body).encode(),
+            headers={"Authorization": self._authorization, "Accept": "application/json",
+                     "Content-Type": "application/json", "User-Agent": "agencution"},
+        )
+        try:
+            with self._open(request, timeout=30) as reply:
+                data = reply.read(5_000_000)
+        except OSError as error:
+            code = getattr(error, "code", type(error).__name__)
+            raise ConnectorError(f"{method} {path.split('?')[0]} failed: {code}") from None
+        return json.loads(data) if data else None
+
+
+class JiraTickets:
+    def __init__(self, url: str, email: str, token: str, done: str = "Done") -> None:
+        # Sample: Connect to one Jira site. Close a ticket with the transition Done.
+        text = base64.b64encode(f"{email}:{token}".encode()).decode()
+        self._api, self.done = _Api(url, "Basic " + text), done
+
+    def read(self, ticket_id: str) -> Ticket:
+        # Sample: Read PAY-101. Return its summary and description.
+        path = f"/rest/api/2/issue/{urllib.parse.quote(ticket_id, safe='')}?fields=summary,description"
+        fields = self._api.call("GET", path)["fields"]
+        return Ticket(ticket_id, fields["summary"], fields.get("description") or "")
+
+    def close(self, ticket_id: str, key: str, text: str) -> None:
+        # Sample: Close PAY-101 two times. Check one comment and one transition.
+        root = f"/rest/api/2/issue/{urllib.parse.quote(ticket_id, safe='')}"
+        mark = f"agencution:{key}"
+        held = self._api.call("GET", root + "/comment?orderBy=-created&maxResults=100")["comments"]
+        if not any(mark in str(c.get("body")) for c in held):
+            self._api.call("POST", root + "/comment", {"body": f"{text}\n\n{mark}"})
+        status = self._api.call("GET", root + "?fields=status")["fields"]["status"]
+        if status["statusCategory"]["key"] == "done":
+            return
+        moves = self._api.call("GET", root + "/transitions")["transitions"]
+        found = next((m["id"] for m in moves if m["name"] == self.done), None)
+        if found is None:
+            raise ConnectorError(f"The ticket has no transition {self.done}")
+        self._api.call("POST", root + "/transitions", {"transition": {"id": found}})
+
+
+class GitHubPulls:
+    def __init__(self, repository: str, token: str, url: str = "https://api.github.com") -> None:
+        # Sample: Connect to repository acme/pay.
+        self.owner, _, self.name = repository.partition("/")
+        self._api = _Api(url, "Bearer " + token)
+        self._root = f"/repos/{urllib.parse.quote(self.owner)}/{urllib.parse.quote(self.name)}/pulls"
+
+    def find(self, branch: str) -> str | None:
+        # Sample: Branch agencution/pay-101 has one PR. Return its URL.
+        query = urllib.parse.urlencode({"head": f"{self.owner}:{branch}", "state": "all"})
+        found = self._api.call("GET", f"{self._root}?{query}")
+        return str(found[0]["html_url"]) if found else None
+
+    def create(self, branch: str, base: str, title: str, body: str) -> str:
+        data = {"head": branch, "base": base, "title": title, "body": body}
+        return str(self._api.call("POST", self._root, data)["html_url"])

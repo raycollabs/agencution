@@ -1,0 +1,204 @@
+from __future__ import annotations
+
+import json
+import tempfile
+from collections.abc import Callable
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Any, Protocol
+
+from agencution.boxes import Actor, BoxSpec, Controller
+from agencution.boxes.controller import ActionDeniedError
+from agencution.contracts.digest import canonical_digest
+from agencution.delivery.git import GitError, GitRepository, PullRequestPort
+from agencution.records import Execution, Finding, Review
+from agencution.stores import StoreConflictError, utc_now
+
+TEST_SCHEMA = "delivery.test/v1"
+
+
+@dataclass(frozen=True)
+class Ticket:
+    id: str
+    title: str
+    text: str
+
+
+class TicketPort(Protocol):
+    def read(self, ticket_id: str) -> Ticket: ...
+
+    def close(self, ticket_id: str, key: str, text: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class Stage:
+    state: str
+    commit: str | None = None
+    pull_request: str | None = None
+    reason: str | None = None
+
+
+class DeliveryFlow:
+    def __init__(
+        self, controller: Controller, repository: GitRepository, tickets: TicketPort,
+        pulls: PullRequestPort, tenant: str, triage: BoxSpec, fix: BoxSpec, test: BoxSpec, *,
+        max_fixes: int = 3, protected: tuple[str, ...] = (".github",),
+        low_risk: Callable[[Path], bool] = lambda change: False,
+    ) -> None:
+        # Sample: Permit 3 fix boxes and protect .github. A person approves each merge.
+        self.controller, self.store = controller, controller.store
+        self.repository, self.tickets, self.pulls = repository, tickets, pulls
+        self.tenant, self.triage, self.fix, self.test = tenant, triage, fix, test
+        self.max_fixes, self.protected, self.low_risk = max_fixes, protected, low_risk
+
+    def _box(
+        self, ticket: Ticket, kind: str, key: str, commit: str, spec: BoxSpec,
+        parent: Execution | None, findings: list[Finding],
+    ) -> Execution:
+        # Sample: Run test box 1 again after a crash. Return the stored box and start no second one.
+        with tempfile.TemporaryDirectory(dir=self.controller.staging) as name:
+            source = Path(name) / "in"
+            self.repository.export(commit, source / "repo")
+            (source / "ticket.json").write_text(
+                json.dumps({**asdict(ticket), "commit": commit}), encoding="utf-8"
+            )
+            known = [{"kind": f.kind, "title": f.title, "statement": f.statement, "data": f.data,
+                      "digest": f.digest} for f in findings]
+            (source / "findings.json").write_text(json.dumps(known), encoding="utf-8")
+            row = self.controller.request(
+                tenant=self.tenant, kind=kind, goal=f"{ticket.id}: {kind}", spec=spec, source=source,
+                actor=Actor("delivery-flow"), workflow_id=self.workflow(ticket.id),
+                parent_id=parent.id if parent else None,
+                request_key=f"{self.workflow(ticket.id)}:{key}", code_version=commit,
+            )
+        self.controller.run(row)
+        return self.controller.get(self.tenant, row.id)
+
+    @staticmethod
+    def workflow(ticket_id: str) -> str:
+        return "delivery:" + ticket_id
+
+    def _findings(self, row: Execution) -> list[Finding]:
+        return self.store.rows("finding", self.tenant, execution_id=row.id)
+
+    def _result(self, row: Execution, commit: str) -> Finding | None:
+        # Sample: Fix box 1 writes a test result. Ignore it. Read the result of the test box only.
+        if row.kind != "delivery.test" or row.state != "DESTROYED":
+            return None
+        found = [f for f in self._findings(row) if f.data_schema == TEST_SCHEMA]
+        if len(found) != 1 or found[0].data.get("commit") != commit:
+            return None
+        return found[0]
+
+    def _change(self, row: Execution, target: Path) -> None:
+        # Sample: Copy the files change/refund.py of fix box 1 to a folder.
+        for item in self.store.rows("artifact", self.tenant, execution_id=row.id):
+            if item.path.startswith("change/"):
+                path = target / item.path.removeprefix("change/")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(self.controller.artifacts.get(self.tenant, item.digest))
+
+    def advance(self, ticket_id: str) -> Stage:
+        # Sample: Run PAY-101 to an open PR. Return WAITING_REVIEW. Approve it. Run again. Return MERGED.
+        ticket = self.tickets.read(ticket_id)
+        first = self.store.one("execution", self.tenant, workflow_id=self.workflow(ticket_id),
+                               kind="delivery.triage")
+        base = first.code_version if first else self.repository.head()
+        parent = self._box(ticket, "delivery.triage", "triage", base, self.triage, None, [])
+        if parent.state != "DESTROYED":
+            return Stage(self._waiting(parent), reason=f"triage {parent.state} {parent.reason_code}")
+        known = self._findings(parent)
+        if not any(f.kind == "DEFECT" for f in known):
+            return Stage("NOT_REPRODUCED")
+        for number in range(1, self.max_fixes + 1):
+            fix = self._box(ticket, "delivery.fix", f"fix:{number}", base, self.fix, parent, known)
+            if self._waiting(fix) == "WAITING":
+                return Stage("WAITING", reason=f"fix {fix.state}")
+            parent = fix
+            if fix.state != "DESTROYED":
+                continue
+            with tempfile.TemporaryDirectory(dir=self.controller.staging) as name:
+                change = Path(name) / "change"
+                change.mkdir()
+                self._change(fix, change)
+                try:
+                    commit = self.repository.commit(
+                        base, change, self.protected, f"{ticket.id}: {ticket.title}"
+                    )
+                except GitError:
+                    known += self._findings(fix)
+                    continue
+                low_risk = self.low_risk(change)
+            box = self._box(ticket, "delivery.test", f"test:{commit}", commit, self.test, fix, [])
+            if self._waiting(box) == "WAITING":
+                return Stage("WAITING", commit, reason=f"test {box.state}")
+            result = self._result(box, commit)
+            if result is not None and result.data.get("passed") is True:
+                return self._deliver(ticket, commit, box, result, low_risk)
+            known += [*self._findings(fix), *self._findings(box)]
+        return Stage("FIX_LIMIT", reason=f"{self.max_fixes} fixes did not pass")
+
+    def _waiting(self, row: Execution) -> str:
+        return "FAILED" if row.state in ("FAILED", "CANCELLED", "LOST", "DESTROYED") else "WAITING"
+
+    def _deliver(
+        self, ticket: Ticket, commit: str, box: Execution, result: Finding, low_risk: bool
+    ) -> Stage:
+        # Sample: The PR reply is lost. Find the PR by its branch. Create no second one.
+        branch = "agencution/" + ticket.id.lower()
+        self.repository.set_branch(branch, commit)
+        pull = self.pulls.find(branch)
+        if pull is None:
+            body = f"Commit {commit}\n\n{result.statement}\n\nTest box: {box.id}\nResult: {result.digest}"
+            pull = self.pulls.create(branch, self.repository.main, f"{ticket.id}: {ticket.title}", body)
+        if low_risk and result.status == "PROPOSED":
+            self._review(result, self.controller.policy.name, "Low-risk change")
+        held = self.store.one("review", self.tenant, finding_id=result.id, decision="ACCEPTED")
+        if held is None:
+            return Stage("WAITING_REVIEW", commit, pull)
+        for _ in range(3):
+            if self.repository.contains(commit):
+                return self._close(ticket, commit, pull)
+            main = self.repository.head()
+            try:
+                merged = self.repository.merge(main, commit, f"Merge {ticket.id}")
+            except GitError as error:
+                return Stage("MERGE_CONFLICT", commit, pull, str(error))
+            check = self._box(ticket, "delivery.test", f"merge:{merged}", merged, self.test, box, [])
+            if self._waiting(check) == "WAITING":
+                return Stage("WAITING", merged, pull)
+            proof = self._result(check, merged)
+            if proof is None or proof.data.get("passed") is not True:
+                return Stage("MERGE_TEST_FAILED", merged, pull)
+            if self.repository.advance_main(merged, main):
+                return self._close(ticket, commit, pull)
+        return Stage("WAITING", commit, pull, "The main branch moves too fast")
+
+    def _close(self, ticket: Ticket, commit: str, pull: str) -> Stage:
+        key = canonical_digest([ticket.id, commit])
+        self.tickets.close(ticket.id, key, f"Merged {commit} from {pull}")
+        return Stage("MERGED", commit, pull)
+
+    def _review(self, result: Finding, reviewer: str, reason: str) -> None:
+        self.store.review(Review(
+            tenant=self.tenant, id="R-" + result.id[2:], finding_id=result.id,
+            finding_digest=result.digest, decision="ACCEPTED", reviewer=reviewer, reason=reason,
+            created_at=utc_now(),
+        ))
+
+    def approve(self, ticket_id: str, commit: str, actor: Actor, note: str) -> None:
+        # Sample: Priya approves commit C-2 of PAY-101. An agent cannot. Another commit gives a conflict.
+        if not actor.person or "operator" not in actor.roles or not note.strip():
+            raise ActionDeniedError("A person with the operator role must give a reason")
+        wanted: Any = None
+        for box in self.store.rows("execution", self.tenant, workflow_id=self.workflow(ticket_id),
+                                   kind="delivery.test"):
+            result = self._result(box, commit)
+            if result is not None and result.data.get("passed") is True:
+                wanted = result
+        if wanted is None or wanted.status != "PROPOSED":
+            raise StoreConflictError("This commit has no passed test that waits for a review")
+        self._review(wanted, actor.id, note)
+
+
+__all__ = ["DeliveryFlow", "Stage", "Ticket", "TicketPort"]
