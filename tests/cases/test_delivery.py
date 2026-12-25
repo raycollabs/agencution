@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -9,7 +10,8 @@ import pytest
 from agencution.boxes import ActionDeniedError, Actor, BoxSpec, RuntimeUnavailableError
 from agencution.delivery import DeliveryFlow, GitRepository, Ticket
 from agencution.delivery.git import GitError
-from agencution.stores import StoreConflictError
+from agencution.records import Review
+from agencution.stores import StoreConflictError, utc_now
 
 IMAGE = "python:3.13.7-slim-bookworm"
 PRIYA = Actor("priya", frozenset({"operator"}), person=True)
@@ -68,10 +70,13 @@ class Tickets:
 
 class Pulls:
     def __init__(self):
-        self.made, self.lose_reply = [], False
+        self.made, self.lose_reply, self.squash = [], False, None
 
     def find(self, branch):
         return next((f"PR-{n}" for n, b in enumerate(self.made, 1) if b == branch), None)
+
+    def merged(self, branch, commit, base):
+        return self.squash
 
     def create(self, branch, base, title, body):
         self.made.append(branch)
@@ -174,6 +179,52 @@ class TestDelivery:
         target = Path(flow.controller.staging) / "check"
         flow.repository.export(flow.repository.head(), target)
         assert (target / "notes.txt").exists() and (target / "refund.py").read_text() == FIXED
+
+    @pytest.mark.parametrize("way", ["merge", "squash", "forward"])
+    def test_person_merges_on_github(self, flow, tmp_path, way):
+        # Sample: Priya merges the PR on GitHub before a review. Main then gets one more commit. Check one test of the merged commit and a closed ticket.
+        stage, repo = flow.advance("PAY-101"), flow.repository
+        if way == "squash":
+            change = tmp_path / "squash"
+            change.mkdir()
+            (change / "refund.py").write_text(FIXED, newline="\n")
+            (change / "tests").mkdir()
+            repo.export(stage.commit, tmp_path / "whole")
+            shutil.copy(tmp_path / "whole/tests/test_refund.py", change / "tests")
+            push(repo, "early.txt", "Early")
+            merged = flow.pulls.squash = repo.commit(repo.head(), change, (), "Squash")
+        else:
+            if way == "merge":
+                push(repo, "early.txt", "Early")
+            merged = repo.merge(repo.head(), stage.commit, "On GitHub") if way == "merge" else stage.commit
+        assert repo.advance_main(merged, repo.head())
+        push(repo, "late.txt", "Late")
+        assert flow.advance("PAY-101").state == "MERGED" and len(flow.tickets.closed) == 1
+        last = flow.store.rows("execution", "pay", kind="delivery.test")[-1]
+        assert last.code_version == merged and kinds(flow).count("test") == 3
+        assert flow.advance("PAY-101").state == "MERGED" and kinds(flow).count("test") == 3
+
+    def test_fault_after_merge_on_github(self, flow):
+        # Sample: Main has a test that fails. Priya merges the PR on GitHub and accepts the finding. Check MERGE_TEST_FAILED and an open ticket.
+        stage, repo = flow.advance("PAY-101"), flow.repository
+        push(repo, "tests/test_new.py",
+             "import unittest\nclass N(unittest.TestCase):\n    def test_n(self):\n        self.fail('no')\n")
+        merged = repo.merge(repo.head(), stage.commit, "On GitHub")
+        assert repo.advance_main(merged, repo.head())
+        flow.approve("PAY-101", stage.commit, PRIYA, "Good")
+        after = flow.advance("PAY-101")
+        assert (after.state, after.commit) == ("MERGE_TEST_FAILED", merged) and flow.tickets.closed == {}
+
+    def test_refused_but_merged(self, flow):
+        # Sample: Priya refuses the finding. Another person merges the PR. Check REFUSED, the reason and an open ticket.
+        stage, repo = flow.advance("PAY-101"), flow.repository
+        box = flow.store.rows("execution", "pay", kind="delivery.test")[-1]
+        finding = flow.store.one("finding", "pay", execution_id=box.id)
+        flow.store.review(Review(tenant="pay", id="R-1", finding_id=finding.id, finding_digest=finding.digest,
+                                 decision="REFUSED", reviewer="priya", reason="Wrong way", created_at=utc_now()))
+        assert repo.advance_main(repo.merge(repo.head(), stage.commit, "On GitHub"), repo.head())
+        after = flow.advance("PAY-101")
+        assert after.state == "REFUSED" and "main has the change" in after.reason and flow.tickets.closed == {}
 
     def test_pr_retry(self, flow):
         # Sample: The PR reply is lost. Run again. Check one PR.

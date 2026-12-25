@@ -9,6 +9,10 @@
 5. A person accepts the finding of the test box in the dashboard.
 6. A test box runs all tests on the merged commit. Agencution then merges it and closes the issue.
 
+Merge in the dashboard, not on GitHub. The dashboard tests the merged commit before it goes to `main`.
+
+If a person merges the pull request on GitHub, Agencution finds that commit and tests it after the merge. This works for a merge commit, a squash and a rebase. If the tests pass, it closes the issue. If they fail, the state is `MERGE_TEST_FAILED`, the issue stays open, and `main` already has the fault. If a person adds a commit to the branch, the state is `BRANCH_CHANGED`.
+
 ## Set up
 
 Log in to Git for the repository first. Then set two variables in the terminal that runs Agencution:

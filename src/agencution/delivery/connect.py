@@ -93,6 +93,15 @@ class GitHubPulls:
         data = {"head": branch, "base": base, "title": title, "body": body}
         return str(self._api.call("POST", self._root, data)["html_url"])
 
+    def merged(self, branch: str, commit: str, base: str) -> str | None:
+        # Sample: Priya uses "Squash and merge" for the PR of C-2. Return the new commit S-1 on main.
+        # Sample: An older PR of the same branch has the commit C-1. Look for C-2. Return None.
+        query = urllib.parse.urlencode({"head": f"{self.owner}:{branch}", "state": "closed", "base": base})
+        for pull in self._api.call("GET", f"{self._root}?{query}"):
+            if pull.get("merged_at") and pull["head"]["sha"] == commit and pull.get("merge_commit_sha"):
+                return str(pull["merge_commit_sha"])
+        return None
+
 
 class GitHubTickets:
     def __init__(

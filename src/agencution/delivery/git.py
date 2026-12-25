@@ -26,6 +26,8 @@ class PullRequestPort(Protocol):
 
     def create(self, branch: str, base: str, title: str, body: str) -> str: ...
 
+    def merged(self, branch: str, commit: str, base: str) -> str | None: ...
+
 
 class GitError(RuntimeError):
     pass
@@ -225,3 +227,22 @@ class GitRepository:
     def contains(self, commit: str) -> bool:
         # Sample: Main holds C-2. Return True.
         return self.base(commit, self.head()) == commit
+
+    def landed(self, commit: str) -> str | None:
+        # Sample: Main gets C-9, then M-1 with C-2, then C-10. Look for C-2. Return M-1.
+        # Sample: Main moves forward to C-2 with no merge commit. Return C-2. Main does not hold C-3. Return None.
+        main = self.head()
+        if self.base(commit, main) != commit:
+            return None
+        names = self._git("rev-list", "--first-parent", f"{commit}..{main}").decode().split()
+        low, high = 0, len(names)
+        while low < high:
+            middle = (low + high) // 2
+            if self.base(commit, names[middle]) == commit:
+                low = middle + 1
+            else:
+                high = middle
+        if not low:
+            return commit
+        first = self._git("rev-parse", names[low - 1] + "^1").decode().strip()
+        return commit if first == commit else names[low - 1]

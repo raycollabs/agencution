@@ -228,8 +228,8 @@ class DeliveryFlow:
     ) -> Stage:
         # Sample: The PR reply is lost. Find the PR by its branch. Create no second one.
         branch = "agencution/" + ticket.id.lower()
-        done = self.repository.contains(commit)
-        if not done and not self.repository.set_branch(branch, commit):
+        landed = self._landed(branch, commit)
+        if not landed and not self.repository.set_branch(branch, commit):
             return Stage("BRANCH_CHANGED", commit, reason=f"Another commit is on {branch}")
         pull = self.pulls.find(branch)
         if pull is None:
@@ -242,12 +242,15 @@ class DeliveryFlow:
         if low_risk and result.status == "PROPOSED":
             self._review(result, self.controller.policy.name, "Low-risk change")
         if result.status == "REFUSED":
-            return Stage("REFUSED", commit, pull, "A person refused the result")
+            return Stage("REFUSED", commit, pull,
+                         "A person refused the result" + (", but main has the change" if landed else ""))
+        if landed:
+            return self._after(ticket, commit, landed, box, pull)
         if not self._accepted(result):
             return Stage("WAITING_REVIEW", commit, pull)
         for _ in range(3):
-            if self.repository.contains(commit):
-                return self._close(ticket, commit, pull)
+            if landed := self._landed(branch, commit):
+                return self._after(ticket, commit, landed, box, pull)
             main = self.repository.head()
             try:
                 merged = self.repository.merge(main, commit, f"Merge {ticket.id}")
@@ -264,6 +267,24 @@ class DeliveryFlow:
             if self.repository.advance_main(merged, main):
                 return self._close(ticket, commit, pull)
         return Stage("WAITING", commit, pull, "The main branch moves too fast")
+
+    def _landed(self, branch: str, commit: str) -> str | None:
+        # Sample: Priya merges the PR on GitHub. Return the commit on main. The PR is open. Return None.
+        found = self.repository.landed(commit)
+        if found is None and (found := self.pulls.merged(branch, commit, self.repository.main)):
+            return found if self.repository.contains(found) else None
+        return found
+
+    def _after(self, ticket: Ticket, commit: str, landed: str, box: Execution, pull: str) -> Stage:
+        # Sample: Main has M-1 with the fix. Test M-1. The tests pass. Close PAY-101.
+        # Sample: M-1 has a test that fails. Return MERGE_TEST_FAILED. PAY-101 stays open.
+        check = self._box(ticket, "delivery.test", f"merge:{landed}", landed, self.test, box, [])
+        if isinstance(check, Stage):
+            return replace(check, commit=landed, pull_request=pull)
+        proof = self._result(check, landed)
+        if proof is None or proof.data.get("passed") is not True:
+            return Stage("MERGE_TEST_FAILED", landed, pull, "Main already has this commit")
+        return self._close(ticket, commit, pull)
 
     def _accepted(self, result: Finding) -> bool:
         return self.store.one("review", self.tenant, finding_id=result.id, decision="ACCEPTED") is not None

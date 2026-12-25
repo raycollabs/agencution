@@ -48,6 +48,9 @@ class Pulls:
     def find(self, branch):
         return "https://github.example/1" if branch in self.made else None
 
+    def merged(self, branch, commit, base):
+        return None
+
     def create(self, branch, base, title, body):
         self.made[branch] = body
         return "https://github.example/1"

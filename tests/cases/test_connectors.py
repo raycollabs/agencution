@@ -38,7 +38,9 @@ def server():
                 state["followed"] = True
                 return self.send(200, {})
             if url.path == "/repos/acme/pay/pulls":
-                return self.send(200, [p for p in state["pulls"] if "acme:" + p["head"] == query["head"][0]])
+                state["query"] = query
+                names = [p["head"]["ref"] if isinstance(p["head"], dict) else p["head"] for p in state["pulls"]]
+                return self.send(200, [p for p, n in zip(state["pulls"], names, strict=True) if "acme:" + n == query["head"][0]])
             if url.path == "/rest/api/2/issue/PAY-101/comment":
                 return self.send(200, {"comments": state["comments"]})
             if url.path == "/rest/api/2/issue/PAY-101/transitions":
@@ -87,6 +89,39 @@ class TestConnectors:
         state["pulls"][0]["state"] = "closed"
         state["pulls"].append({**state["pulls"][0], "state": "open", "html_url": "https://github.example/open"})
         assert pulls.find("agencution/pay-101") == "https://github.example/open"
+
+    def test_github_merged_pull(self, server):
+        # Sample: The branch has 3 closed PRs: C-1 is merged, C-2 is closed only, C-2 is merged as S-2. Look for C-2 and get S-2. Look for C-3 and get None.
+        url, state = server
+        state["pulls"] = [
+            {"head": {"sha": sha, "ref": "agencution/pay-101"}, "merged_at": at, "merge_commit_sha": made}
+            for sha, at, made in [("C-1", "2026-12-25", "S-1"), ("C-2", None, "T-2"), ("C-2", "2026-12-25", "S-2")]]
+        pulls = GitHubPulls("acme/pay", "token", url)
+        assert pulls.merged("agencution/pay-101", "C-2", "main") == "S-2"
+        assert pulls.merged("agencution/pay-101", "C-3", "main") is None
+        assert state["query"] == {"head": ["acme:agencution/pay-101"], "state": ["closed"], "base": ["main"]}
+
+    def test_landed(self, tmp_path):
+        # Sample: Main gets A-1, a merge M of C-2, and A-2. Look for C-2 and get M. A-1 gives A-1. The first commit gives itself. C-3 is not on main and gives None.
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(tmp_path / "r.git")], check=True)
+        repo, change = GitRepository(tmp_path / "r.git"), tmp_path / "change"
+        change.mkdir()
+        tree = repo._git("mktree", data=b"").decode().strip()
+        root = repo._git("commit-tree", tree, "-m", "Start").decode().strip()
+        assert repo.set_branch("main", root)
+
+        def add(base, name):
+            for old in change.iterdir():
+                old.unlink()
+            (change / name).write_text(name)
+            return repo.commit(base, change, (), name)
+
+        first = add(root, "a1")
+        fix, other = add(root, "c2"), add(root, "c3")
+        merged = repo.merge(first, fix, "Merge")
+        last = add(merged, "a2")
+        assert repo.advance_main(last, root)
+        assert [repo.landed(c) for c in (fix, first, root, merged, last, other)] == [merged, first, root, merged, last, None]
 
     def test_token_stays(self, server):
         # Sample: Refuse plain http to another host. Do not follow a redirect. The error does not show the token.
