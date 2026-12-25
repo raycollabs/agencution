@@ -197,14 +197,15 @@ class TestDelivery:
         assert (target / "tests/test_a.py").read_text() == "x = 1"
 
     def test_pull_text_is_quoted(self, flow):
-        # Sample: The test output has "@everyone" and a code fence. Check that both stay inside one code block of the PR.
+        # Sample: The test output has "@everyone" and a code fence. Check that both stay inside the second code block of the PR. The first one lists the files.
         texts = []
         flow.test = replace(flow.test, command=("python", "-c", TEST.replace(
             '(out / "test.log").read_text()[-500:]', '"```\\n@everyone"')))
         real = flow.pulls.create
         flow.pulls.create = lambda branch, base, title, body: (texts.append(body), real(branch, base, title, body))[1]
         assert flow.advance("PAY-101").state == "WAITING_REVIEW"
-        before, inside, after = texts[0].split("```")
+        before, names, middle, inside, after = texts[0].split("```")
+        assert names.split() == ["refund.py", "tests/test_refund.py"] and "Tests:" in middle
         assert "@everyone" in inside and "@everyone" not in before + after
 
     def test_ticket_edit(self, flow):
