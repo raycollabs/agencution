@@ -40,12 +40,22 @@ class TestSoak:
                 Policy(auto_run_kinds=frozenset({{"work"}})), lease_seconds=3)
             c.recover(); c.run_all(4)
         """)
+
+        def ended():
+            return len(store.rows("execution", "t", state="DESTROYED"))
+
         rng, kills, end = random.Random(seed), 0, time.monotonic() + 95
         try:
             while True:
                 process = subprocess.Popen([sys.executable, "-c", worker], stderr=subprocess.PIPE, text=True)
                 try:
-                    _, error = process.communicate(timeout=rng.uniform(3, 5) if kills < 3 else 60)
+                    if kills < 3:
+                        # Sample: 12 boxes ended. The random number is 6. Kill the controller soon after box 18 ends.
+                        goal = ended() + rng.randint(3, 9)
+                        while ended() < goal and process.poll() is None and time.monotonic() < end:
+                            time.sleep(0.1)
+                        time.sleep(rng.uniform(0, 0.5))
+                    _, error = process.communicate(timeout=0.01 if kills < 3 else 60)
                     assert process.returncode == 0, error
                 except subprocess.TimeoutExpired:
                     process.kill()
