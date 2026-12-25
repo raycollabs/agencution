@@ -193,12 +193,15 @@ def submit(
             artifacts.put(execution.tenant, folder / name, digest)
         try:
             store.write(*operations, *also)
-            return submission
+            held = submission
         except StoreConflictError as error:
             held = store.one("submission", execution.tenant, id=submission.id)
             if held is None:
                 raise ManifestError("The store refused the records: " + str(error)) from None
     if held.manifest_digest != submission.manifest_digest:
         raise ManifestError("The receipt has another manifest")
-    return held  # type: ignore[no-any-return]
-
+    # Sample: A person deletes the same file of an older box at this moment. Store it again.
+    for name, digest in files.items():
+        if not artifacts.path(execution.tenant, digest).exists():
+            artifacts.put(execution.tenant, folder / name, digest)
+    return held

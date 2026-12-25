@@ -15,7 +15,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from agencution.boxes import ActionDeniedError, Actor, Controller, RuntimeUnavailableError
 from agencution.boxes.controller import ENDED
-from agencution.records import Review
+from agencution.records import DELETED, Review
 from agencution.stores import StoreConflictError, StoreUnavailableError, utc_now
 
 COOKIE = "agencution_session"
@@ -143,10 +143,16 @@ class Dashboard:
         if operator and row.state == "RUNNING":
             page.append(self._form(session, tenant, item, "extend", "60").replace(
                 ">Extend<", ">Add 60 s<"))
-        page.append("<h2>Findings</h2><table>")
         restricted = "restricted" in session.user.roles
         closed = not restricted and self.store.one(
             "finding", tenant, execution_id=item, sensitivity="RESTRICTED") is not None
+        gone = row.goal == DELETED
+        if operator and row.state in ENDED and not gone and not closed:
+            page.append("<p>Delete removes the texts and files of this box. You cannot undo it.</p>")
+            page.append(self._form(session, tenant, item, "delete"))
+        if self.store.one("outbox", tenant, topic="files.delete", record_id=item, done_at=None):
+            page.append("<p class=error>Some files of this box wait for deletion</p>")
+        page.append("<h2>Findings</h2><table>")
         held = self.store.rows("artifact", tenant, execution_id=item, limit=10_000)
         files = {a.id: a.path for a in held}
         for f in self.store.rows("finding", tenant, execution_id=item):
@@ -159,7 +165,7 @@ class Dashboard:
                 )
             )
             page.append(f"<tr><td>{escape(f.kind)}<td class=state>{escape(f.status)}<td>{text}<td>")
-            if operator and f.status == "PROPOSED" and not hide:
+            if operator and f.status == "PROPOSED" and not hide and not gone:
                 page.append(self._form(session, tenant, f.id, "accept", f.digest))
                 page.append(self._form(session, tenant, f.id, "refuse", f.digest))
         page.append("</table><h2>Files</h2><table>")
@@ -218,12 +224,15 @@ class Dashboard:
         if action == "extend":
             self.controller.extend(tenant, item, 60, actor, note)
             return item
+        if action == "delete":
+            self.controller.delete(tenant, item, actor, note)
+            return item
         held = self.store.one("finding", tenant, id=item)
         if held is None:
             raise KeyError(item)
         if held.sensitivity == "RESTRICTED" and "restricted" not in user.roles:
             raise ActionDeniedError("Your role does not permit this action")
-        if not note or held.status != "PROPOSED" or held.digest != form.get("digest"):
+        if not note or held.title == DELETED or held.status != "PROPOSED" or held.digest != form.get("digest"):
             raise StoreConflictError("The finding changed or has no reason")
         self.store.review(Review(
             tenant=tenant, id="R-" + secrets.token_hex(10), finding_id=item,
@@ -350,7 +359,7 @@ class Dashboard:
                     app.logout(self.key())
                     cookie = f"{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
                     return self.reply(303, Location="/", Set_Cookie=cookie)
-                if action not in ("approve", "stop", "extend", "accept", "refuse"):
+                if action not in ("approve", "stop", "extend", "accept", "refuse", "delete"):
                     raise KeyError(action)
                 box = app.act(session, action, form)
                 self.reply(303, Location="/box?" + urlencode({"tenant": form["tenant"], "id": box}))

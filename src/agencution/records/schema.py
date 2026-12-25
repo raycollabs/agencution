@@ -6,7 +6,7 @@ from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
-VERSIONS = (1,)
+VERSIONS = (1, 2)
 LOCK_ID = 4_702_611_224
 
 
@@ -46,6 +46,7 @@ def open_sqlite(path: str | Path, *, readonly: bool = False) -> sqlite3.Connecti
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA busy_timeout = 5000")
     db.execute("PRAGMA foreign_keys = ON")
+    db.execute("PRAGMA secure_delete = ON")
     if readonly:
         db.execute("PRAGMA query_only = ON")
     else:
@@ -54,7 +55,7 @@ def open_sqlite(path: str | Path, *, readonly: bool = False) -> sqlite3.Connecti
 
 
 def apply_sqlite(db: sqlite3.Connection) -> list[int]:
-    # Sample: Apply to an empty file. Return [1]. Apply again. Return [].
+    # Sample: Apply to an empty file. Return [1, 2]. Apply again. Return [].
     db.execute("BEGIN IMMEDIATE")
     try:
         db.execute(
@@ -89,7 +90,7 @@ def _statements(text: str) -> list[str]:
 
 
 def apply_postgres(db: Any) -> list[int]:
-    # Sample: Apply with a psycopg owner connection. Return [1]. Apply again. Return [].
+    # Sample: Apply with a psycopg owner connection. Return [1, 2]. Apply again. Return [].
     try:
         with db.cursor() as cursor:
             cursor.execute(f"SELECT pg_advisory_xact_lock({LOCK_ID})")

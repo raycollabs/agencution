@@ -68,8 +68,8 @@ class Db:
         self.prefix = "agencution." if dialect == "postgres" else ""
 
     def run(self, sql, args=()):
-        # Sample: Run "SELECT id FROM {}finding". Use agencution.finding in PostgreSQL.
-        sql = sql.replace("{}", self.prefix)
+        # Sample: Run "SELECT id FROM {}finding". Use agencution.finding in PostgreSQL. Write EMPTY for an empty JSON object.
+        sql = sql.replace("{}", self.prefix).replace("EMPTY", "{}")
         if self.dialect == "postgres":
             sql = sql.replace("?", "%s")
         cursor = self.raw.execute(sql, args)

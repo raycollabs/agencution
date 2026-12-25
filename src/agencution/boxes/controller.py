@@ -11,6 +11,7 @@ from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +25,7 @@ from agencution.boxes.docker import (
 from agencution.boxes.spec import BoxSpec, folder_digest
 from agencution.boxes.submit import SECRETS, ManifestError, submit
 from agencution.contracts.digest import canonical_digest
-from agencution.records import Execution, ExecutionEvent, Review
+from agencution.records import DELETED, Execution, ExecutionEvent, OutboxItem, Review
 from agencution.stores import (
     Insert,
     SqlStore,
@@ -136,6 +137,8 @@ class Controller:
         # Sample: Request box E-1 with key K-1 two times. Return the same box. Copy its input one time.
         if spec.seconds > self.policy.max_seconds:
             raise ActionDeniedError("The box needs more time than the policy permits")
+        if goal == DELETED:
+            raise ValueError("This goal is reserved for deleted boxes")
         text = canonical_digest([tenant, request_key]) if request_key else secrets.token_hex(32)
         execution_id = "E-" + text[:20]
         folder = self._folder(tenant, execution_id)
@@ -259,9 +262,75 @@ class Controller:
         ended = self.store.rows("execution", tenant, state=("FAILED", "LOST"), newest=True, limit=1000)
         return [
             row for row in ended
-            if not any(child.kind == row.kind for child in
+            if row.goal != DELETED and not any(child.kind == row.kind for child in
                        self.store.rows("execution", tenant, parent_id=row.id, limit=100))
         ]
+
+    def delete(self, tenant: str, execution_id: str, actor: Actor, note: str) -> None:
+        # Sample: Priya deletes E-1. Its texts and files are gone. Its digests, events and reviews stay.
+        self._operator(actor, note)
+        row = self.get(tenant, execution_id)
+        if row.state not in ENDED or row.goal == DELETED:
+            raise StoreConflictError("Only an ended box that is not deleted can be deleted")
+        found = self.store.rows("finding", tenant, execution_id=execution_id, limit=ROWS)
+        if any(f.sensitivity == "RESTRICTED" for f in found) and "restricted" not in actor.roles:
+            raise ActionDeniedError("This box has a restricted finding")
+        now = utc_now()
+        work: list[Operation] = [
+            self._event(tenant, execution_id, "DELETED", None, actor.id, "DELETED_BY_PERSON", note),
+            Update("execution", (tenant, execution_id), {"goal": DELETED}, {"goal": row.goal}),
+            Insert(OutboxItem(tenant=tenant, id="X-" + execution_id, topic="files.delete",
+                              record_type="execution", record_id=execution_id, created_at=now)),
+        ]
+        for f in found:
+            work.append(Update("finding", (tenant, f.id), {
+                "title": DELETED, "statement": DELETED, "data": {}, "tags": [], "confidence": None}))
+            work.append(Insert(OutboxItem(
+                tenant=tenant, id="X-" + f.id, topic="finding.deleted", record_type="finding",
+                record_id=f.id, created_at=now)))
+            for v in self.store.rows("evidence", tenant, finding_id=f.id, limit=ROWS):
+                work.append(Update("evidence", (tenant, v.id), {
+                    "reference": DELETED if v.reference is not None else None, "locator": {}}))
+            for link in self.store.rows("finding_link", tenant, finding_id=f.id, limit=ROWS):
+                if link.target_ref is not None:
+                    work.append(Update("finding_link", (tenant, link.id), {"target_ref": DELETED}))
+        for a in self.store.rows("artifact", tenant, execution_id=execution_id, limit=ROWS):
+            work.append(Update("artifact", (tenant, a.id), {"path": f"{DELETED}/{a.id}"}))
+        for c in self.store.rows("continuation", tenant, execution_id=execution_id, limit=ROWS):
+            work.append(Update("continuation", (tenant, c.id), {
+                "done": [], "remaining": [], "next_action": None, "open_questions": [], "blockers": []}))
+        for e in self.store.rows("execution_event", tenant, execution_id=execution_id, limit=ROWS):
+            if e.state in ("FAILED", "HOLD") and e.note is not None:
+                work.append(Update("execution_event", (tenant, execution_id, e.seq), {"note": DELETED}))
+        self.store.write(*work)
+        with suppress(RuntimeUnavailableError):
+            self._clean(row)
+        self._delete_files(tenant)
+
+    def _delete_files(self, tenant: str) -> None:
+        # Sample: Another program holds a file of E-1 open. Keep the task. The next recover deletes the file.
+        for task in self.store.rows("outbox", tenant, topic="files.delete", done_at=None):
+            box = task.record_id
+            digests = {a.digest for a in
+                       self.store.rows("artifact", tenant, execution_id=box, limit=ROWS)}
+            first = self.store.one("execution_event", tenant, execution_id=box, seq=1)
+            if first and first.args_digest:
+                digests.add(first.args_digest)
+            try:
+                for digest in digests:
+                    self.artifacts.remove(tenant, digest, partial(self._used, tenant, digest))
+            except OSError:
+                continue
+            with suppress(StoreConflictError):
+                self.store.write(Update(
+                    "outbox", (tenant, task.id), {"done_at": utc_now()}, {"done_at": None}))
+
+    def _used(self, tenant: str, digest: str) -> bool:
+        # Sample: E-1 and E-2 have the same file. E-1 is deleted. Return True, because E-2 stays.
+        boxes = {a.execution_id for a in self.store.rows("artifact", tenant, digest=digest, limit=ROWS)}
+        boxes |= {e.execution_id for e in
+                  self.store.rows("execution_event", tenant, args_digest=digest, limit=ROWS)}
+        return any(self.get(tenant, box).goal != DELETED for box in boxes)
 
     def _clean(self, row: Execution) -> None:
         # Sample: Remove the container and the staging folder of E-1.
@@ -419,6 +488,7 @@ class Controller:
         result, known, names, full = {}, set(), self.runtime.names(), False
         folders = self._old_folders()
         for tenant in self.store.tenants():
+            self._delete_files(tenant)
             rows = self.store.rows("execution", tenant, state=(*WAITING, *ACTIVE), limit=ROWS)
             full = full or len(rows) == ROWS
             for row in rows:
@@ -476,7 +546,7 @@ class Controller:
     def retry(self, tenant: str, execution_id: str, source: Path, spec: BoxSpec) -> Execution:
         # Sample: E-1 is LOST. Request attempt 2 two times. Return one new box with parent E-1.
         row = self.get(tenant, execution_id)
-        if row.state not in ("LOST", "FAILED"):
+        if row.state not in ("LOST", "FAILED") or row.goal == DELETED:
             raise StoreConflictError("Only a LOST or FAILED box can have a retry")
         return self.request(
             tenant=tenant, kind=row.kind, goal=row.goal, spec=spec, source=source,
@@ -525,8 +595,10 @@ class Controller:
         last = found[0]
         if (last.plan_revision, last.input_digest) != (plan_revision, input_digest):
             raise StaleContinuationError("The plan or the input changed")
+        if self.get(tenant, last.execution_id).goal == DELETED:
+            raise StaleContinuationError("A person deleted the box of this plan")
         accepted = [
-            row for box in self.store.rows("execution", tenant, workflow_id=workflow_id)
+            row for box in self.store.rows("execution", tenant, workflow_id=workflow_id) if box.goal != DELETED
             for row in self.store.rows("finding", tenant, execution_id=box.id, status="ACCEPTED")
         ]
         return {"continuation": last, "findings": accepted}

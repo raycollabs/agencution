@@ -3,11 +3,19 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Sequence
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
-from agencution.records import apply_sqlite, columns, open_sqlite
-from agencution.stores.base import Capabilities, Hit, Operation, SqlStore, StoreUnavailableError
+from agencution.records import DELETED, apply_sqlite, columns, open_sqlite
+from agencution.stores.base import (
+    Capabilities,
+    Hit,
+    Operation,
+    SqlStore,
+    StoreUnavailableError,
+    deletes,
+)
 from agencution.stores.lock import FolderLock
 
 
@@ -42,7 +50,12 @@ class SqliteStore(SqlStore):
         self.db.execute("BEGIN IMMEDIATE")
 
     def _commit(self, operations: Sequence[Operation]) -> None:
+        # Sample: Delete the texts of box E-1. Read the bytes of agencution.db. Do not find the old title.
         self.db.execute("COMMIT")
+        if deletes(operations):
+            with suppress(sqlite3.OperationalError):
+                self.db.execute("INSERT INTO finding_search (finding_search) VALUES ('optimize')")
+                self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
 
     def _rollback(self) -> None:
         if self.db.in_transaction:
@@ -76,7 +89,7 @@ class SqliteStore(SqlStore):
             f"SELECT {names}, -bm25(finding_search, 0, 0, 2.0, 1.0) AS score "
             "FROM finding_search JOIN finding f "
             "ON f.tenant = finding_search.tenant AND f.id = finding_search.id "
-            f"WHERE finding_search MATCH ? AND {test} ORDER BY score DESC, f.id LIMIT {int(limit)}",
+            f"WHERE finding_search MATCH ? AND f.title <> '{DELETED}' AND {test} ORDER BY score DESC, f.id LIMIT {int(limit)}",
             [query, *args],
         )
         return [Hit(self._record("finding", row[:-1]), float(row[-1])) for row in found]

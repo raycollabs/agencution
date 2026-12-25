@@ -285,3 +285,14 @@ class TestDelivery:
         flow.retry_seconds = 0
         assert [flow.advance("PAY-101").state for _ in range(2)] == ["FAILED", "FAILED"]
         assert len(kinds(flow)) == 3
+
+    def test_deleted_box_stops_ticket(self, flow):
+        # Sample: PAY-101 waits for a review. Priya deletes its triage box. The next call returns DELETED and starts no box.
+        flow.advance("PAY-101")
+        row = next(r for r in flow.store.rows("execution", "pay") if r.kind == "delivery.triage")
+        person = Actor("priya", frozenset({"operator", "restricted"}), person=True)
+        flow.controller.delete("pay", row.id, person, "Private ticket")
+        count = len(flow.store.rows("execution", "pay"))
+        assert flow.advance("PAY-101").state == "DELETED" and len(flow.store.rows("execution", "pay")) == count
+        kept = flow.store.one("execution_event", "pay", execution_id=row.id, seq=1).args_digest
+        assert kept and not flow.controller.artifacts.path("pay", kept).exists()

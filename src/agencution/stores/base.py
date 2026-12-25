@@ -11,6 +11,7 @@ from agencution.records import (
     JSON_COLUMNS,
     KEYS,
     TABLES,
+    ExecutionEvent,
     Finding,
     Record,
     Review,
@@ -54,6 +55,14 @@ class Update:
 
 
 Operation = Insert | Update
+
+
+def deletes(operations: Sequence[Operation]) -> bool:
+    # Sample: Pass the DELETED event of box E-1. Return True. Pass finding F-1. Return False.
+    return any(
+        isinstance(o, Insert) and isinstance(o.record, ExecutionEvent)
+        and o.record.event_type == "DELETED" for o in operations
+    )
 
 
 @dataclass(frozen=True)

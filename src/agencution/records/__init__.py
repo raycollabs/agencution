@@ -1,4 +1,5 @@
 from agencution.records.models import (
+    DELETED,
     JSON_COLUMNS,
     KEYS,
     TABLES,
@@ -26,6 +27,7 @@ from agencution.records.schema import (
 )
 
 __all__ = [
+    "DELETED",
     "JSON_COLUMNS",
     "KEYS",
     "TABLES",

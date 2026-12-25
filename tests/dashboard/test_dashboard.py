@@ -177,3 +177,25 @@ class TestDashboard:
         for person, seen in ((sam, False), (priya, True)):
             assert person.get(f"/box?tenant=oil&id={row.id}") == 200
             assert ("Pay of Alex" in person.page) is seen and "EXIT_3" in person.page
+
+    def test_delete(self, world):
+        # Sample: The box waits. No user sees Delete. It ends with a restricted finding. Only ana sees Delete. Ana deletes it with a reason. Check no text and no second Delete.
+        c, row, _, client = world
+        page = "/box?tenant=oil&id=" + row.id
+        ana, priya = client("ana"), client("priya")
+        ana.get(page)
+        assert "action=/delete" not in ana.page
+        c.approve("oil", row.id, c.request_digest(row), Actor("priya", frozenset({"operator"}), person=True), "Yes")
+        c.run(c.get("oil", row.id))
+        priya.get(page)
+        assert "action=/delete" not in priya.page
+        ana.get(page)
+        form = ana.form("delete")
+        priya.get("/")
+        csrf = re.search(r"name=csrf value='([^']+)'", priya.page).group(1)
+        assert priya.post("delete", **{**form, "csrf": csrf, "note": "Old"}) == 403
+        assert ana.post("delete", **form, note=" ") == 409
+        assert ana.post("delete", **form, note="Alex asked") == 303
+        ana.get(page)
+        assert "Salary" not in ana.page and "salary" not in ana.page and "Alex asked" in ana.page
+        assert "action=/delete" not in ana.page and "action=/accept" not in ana.page

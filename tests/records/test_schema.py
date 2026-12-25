@@ -212,3 +212,92 @@ class TestSharedAccessSqlite:
         with pytest.raises(sqlite3.OperationalError):
             reader.execute("DELETE FROM finding")
         reader.close()
+
+
+GONE = {
+    "execution": "goal = '[deleted]'",
+    "finding": "title = '[deleted]', statement = '[deleted]', data = 'EMPTY', tags = '[]', confidence = NULL",
+    "evidence": "locator = 'EMPTY'",
+    "artifact": "path = '[deleted]/' || id",
+    "finding_link": "target_ref = '[deleted]'",
+    "continuation": "done = '[]', remaining = '[]', next_action = NULL, open_questions = '[]', blockers = '[]'",
+}
+
+
+def event(seq=2, event_type="DELETED", **changes):
+    return replace(world()[1], seq=seq, event_type=event_type, state=None, actor="priya", note="Old", **changes)
+
+
+class TestDeletedForm:
+    def test_only_after_event_of_ended_box(self, db):
+        # Sample: Delete the texts of E-1 with no DELETED event. Check a refusal. E-1 still waits. Check a refusal. E-1 is DESTROYED. Check the change.
+        db.add(*world())
+
+        def all_refused():
+            for table, change in GONE.items():
+                assert "cannot change" in refused(db, lambda t=table, c=change: db.run(f"UPDATE {{}}{t} SET {c}"))
+
+        all_refused()
+        db.add(event())
+        all_refused()
+        db.run("UPDATE {}execution SET state = 'DESTROYED'")
+        for table, change in GONE.items():
+            db.run(f"UPDATE {{}}{table} SET {change}")
+        assert db.run("SELECT title, digest FROM {}finding") == [("[deleted]", finding().digest)]
+        sql = ("SELECT id FROM finding_search WHERE finding_search MATCH 'refund'" if db.dialect == "sqlite"
+               else "SELECT id FROM {}finding WHERE search @@ websearch_to_tsquery('english', 'refund')")
+        assert db.run(sql) == []
+
+    def test_no_other_change(self, db):
+        # Sample: E-1 is deleted. Write another title, half of the deleted form, another digest or another reason. Check refusals.
+        db.add(*world(), event())
+        db.run("UPDATE {}execution SET state = 'DESTROYED'")
+        full = GONE["finding"]
+        for table, change in (("finding", "title = 'No defect'"), ("finding", "title = '[deleted]'"),
+                              ("finding", full + ", digest = '" + "b" * 64 + "'"), ("finding", full + ", kind = 'FACT'"),
+                              ("artifact", "path = 'x'"), ("artifact", GONE["artifact"] + ", size_bytes = 1"),
+                              ("evidence", "locator = 'EMPTY', reference = '[deleted]'"), ("execution", "goal = 'x'"),
+                              ("execution_event", "note = '[deleted]'"), ("submission", "finding_count = 0")):
+            refused(db, lambda t=table, c=change: db.run(f"UPDATE {{}}{t} SET {c}"))
+        assert db.run("SELECT title FROM {}finding") == [("Refund posts twice after a retry",)]
+
+    def test_upgrade_from_version_1(self, make, db, monkeypatch):
+        # Sample: A database has version 1 and F-1. Apply version 2. Check [2], F-1 and no new version after that.
+        name = "public.agencution_schema_migration" if db.dialect == "postgres" else "schema_migration"
+        assert db.run(f"SELECT version FROM {name} ORDER BY version") == [(1,), (2,)]
+        from agencution.records import schema
+
+        monkeypatch.setattr(schema, "VERSIONS", (1,))
+        if db.dialect == "postgres":
+            db.run("DROP SCHEMA agencution CASCADE")
+            db.run("DROP TABLE " + name)
+            db.raw.autocommit = False
+            held, apply = db, apply_postgres
+        else:
+            held, apply = type(db)("sqlite", open_sqlite(str(db.url) + "1")), apply_sqlite
+        assert apply(held.raw) == [1]
+        held.add(*world())
+        if db.dialect == "postgres":
+            held.raw.commit()
+        monkeypatch.setattr(schema, "VERSIONS", (1, 2))
+        assert apply(held.raw) == [2] and apply(held.raw) == []
+        assert held.run("SELECT id FROM {}finding") == [("F-1",)]
+        held.raw.close() if db.dialect == "sqlite" else held.raw.rollback()
+
+
+class TestEraserPostgres:
+    def test_roles(self, postgres_db, login):
+        # Sample: The writer and the reviewer cannot delete the text of F-1. The eraser of gas sees no row. The eraser of oil can, but it cannot accept F-1.
+        postgres_db.add(*world())
+        postgres_db.run("UPDATE {}execution SET state = 'DESTROYED'")
+        change = "UPDATE {}finding SET " + GONE["finding"]
+        for role in ("agencution_writer", "agencution_reviewer", "agencution_reader"):
+            user = login(role, "oil")
+            assert "permission denied" in refused(user, lambda u=user: u.run(change))
+        login("agencution_eraser", "gas").run(change)
+        eraser = login("agencution_eraser", "oil")
+        eraser.add(event())
+        for table, text in GONE.items():
+            eraser.run(f"UPDATE {{}}{table} SET {text}")
+        assert "permission denied" in refused(eraser, lambda: eraser.run("UPDATE {}finding SET status = 'ACCEPTED'"))
+        assert postgres_db.run("SELECT title FROM {}finding") == [("[deleted]",)]

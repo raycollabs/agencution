@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any
 
-from agencution.records import apply_postgres, columns
+from agencution.records import DELETED, apply_postgres, columns
 from agencution.stores.base import Capabilities, Hit, Operation, SqlStore, StoreUnavailableError
 
 
@@ -81,7 +81,7 @@ class PostgresStore(SqlStore):
             "finding",
             f"SELECT {names}, ts_rank_cd(f.search, q) AS score "
             "FROM agencution.finding f, websearch_to_tsquery('english', %s) q "
-            f"WHERE f.search @@ q AND {test} ORDER BY score DESC, f.id LIMIT {int(limit)}",
+            f"WHERE f.search @@ q AND f.title <> '{DELETED}' AND {test} ORDER BY score DESC, f.id LIMIT {int(limit)}",
             [" or ".join(words), *args],
         )
         return [Hit(self._record("finding", row[:-1]), float(row[-1])) for row in found]

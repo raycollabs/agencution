@@ -4,6 +4,7 @@ import hashlib
 import os
 import secrets
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 
@@ -55,6 +56,17 @@ class FolderArtifacts:
             return hashlib.sha256(target.read_bytes()).hexdigest() == digest
         except (FileNotFoundError, PermissionError):
             return False
+
+    def remove(self, tenant: str, digest: str, used: Callable[[], bool]) -> None:
+        # Sample: No box uses ab12... now. Delete the file. Box 2 submits the same file during this. Put it back.
+        target = self.path(tenant, digest)
+        if target.exists() and not used():
+            target.replace(target.with_name(f"{digest}.{secrets.token_hex(4)}.old"))
+        for aside in target.parent.glob(digest + ".*.old"):
+            if used() and not target.exists():
+                aside.replace(target)
+            else:
+                aside.unlink(missing_ok=True)
 
     def get(self, tenant: str, digest: str) -> bytes:
         # Sample: Read a stored file. Return its bytes. A damaged file raises ValueError.

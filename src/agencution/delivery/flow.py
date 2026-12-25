@@ -14,7 +14,7 @@ from agencution.boxes import Actor, BoxSpec, Controller
 from agencution.boxes.controller import ENDED, ActionDeniedError
 from agencution.contracts.digest import canonical_digest
 from agencution.delivery.git import ChangeRefusedError, GitError, GitRepository, PullRequestPort
-from agencution.records import Execution, Finding, Review
+from agencution.records import DELETED, Execution, Finding, Review
 from agencution.stores import StoreConflictError, utc_now
 
 TEST_SCHEMA = "delivery.test/v1"
@@ -143,6 +143,9 @@ class DeliveryFlow:
             raise ValueError("The ticket name is not valid")
         first = self.store.one("execution", self.tenant, workflow_id=self.workflow(ticket_id),
                                kind="delivery.triage")
+        # Sample: Priya deletes the test box of PAY-101. The next call returns DELETED and starts no box.
+        if self.store.one("execution", self.tenant, workflow_id=self.workflow(ticket_id), goal=DELETED):
+            return Stage("DELETED", reason="A person deleted a box of this ticket")
         ticket, kept = self._ticket(first, ticket_id)
         base = first.code_version if first else self.repository.head()
         parent = self._box(ticket, "delivery.triage", "triage", base, self.triage, None, [], kept)
