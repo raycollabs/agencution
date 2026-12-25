@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
 from agencution.boxes import BoxSpec
+from agencution.boxes.controller import move
 from agencution.boxes.submit import SECRETS, ManifestError, build
 from agencution.records import Execution
 
@@ -27,6 +29,25 @@ def read(tmp_path, text):
 
 
 class TestValues:
+    def test_folder_is_held(self, tmp_path, monkeypatch):
+        # Sample: Windows refuses the move 3 times. Check the new folder. Windows refuses it each time. Check PermissionError and the old folder.
+        real, left = Path.rename, [3]
+
+        def rename(self, target):
+            if left[0]:
+                left[0] -= 1
+                raise PermissionError("Access is denied")
+            return real(self, target)
+
+        monkeypatch.setattr(Path, "rename", rename)
+        (tmp_path / "part").mkdir()
+        move(tmp_path / "part", tmp_path / "out")
+        assert (tmp_path / "out").is_dir() and not (tmp_path / "part").exists()
+        left[0] = 1000
+        with pytest.raises(PermissionError):
+            move(tmp_path / "out", tmp_path / "part")
+        assert (tmp_path / "out").is_dir()
+
     @pytest.mark.parametrize("change", [
         {"cpus": float("nan")}, {"cpus": float("inf")}, {"allow_hosts": ("a.example:0",)},
         {"allow_hosts": ("a.example:65536",)}])

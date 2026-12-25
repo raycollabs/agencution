@@ -69,6 +69,18 @@ class Policy:
     hold_seconds: int = 86_400
 
 
+def move(source: Path, target: Path) -> None:
+    # Sample: A virus scanner holds a file of the folder for 0.3 s. Windows refuses the move. Try again. Check the new folder.
+    for last in (False,) * 39 + (True,):
+        try:
+            source.rename(target)
+            return
+        except PermissionError:
+            if last:
+                raise
+            time.sleep(0.05)
+
+
 def _later(seconds: float) -> str:
     # Sample: Add 30 s to the present time. Return a UTC text.
     moment = datetime.now(UTC) + timedelta(seconds=seconds)
@@ -200,7 +212,7 @@ class Controller:
     def _place(self, part: Path, folder: Path, row: Execution) -> None:
         # Sample: Two callers place the input of E-1. Keep one folder. E-1 already ended. Keep none.
         try:
-            part.rename(folder)
+            move(part, folder)
         except OSError:
             if not (folder / "spec.json").is_file() and self.get(row.tenant, row.id).state in WAITING:
                 raise
@@ -439,7 +451,7 @@ class Controller:
                 self.runtime.collect(name, spec, folder / "part")
             except (BoxGoneError, OutputRefusedError) as error:
                 return self._fail(row, "OUTPUT_REFUSED", str(error))
-            (folder / "part").replace(folder / "out")
+            move(folder / "part", folder / "out")
         finally:
             if access and self.gateway:
                 self.gateway.end(access)
