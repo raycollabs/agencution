@@ -51,6 +51,9 @@ class Pulls:
     def merged(self, branch, commit, base):
         return None
 
+    def check(self, commit, state, text):
+        self.state = state
+
     def create(self, branch, base, title, body):
         self.made[branch] = body
         return "https://github.example/1"

@@ -70,13 +70,16 @@ class Tickets:
 
 class Pulls:
     def __init__(self):
-        self.made, self.lose_reply, self.squash = [], False, None
+        self.made, self.lose_reply, self.squash, self.checks = [], False, None, []
 
     def find(self, branch):
         return next((f"PR-{n}" for n, b in enumerate(self.made, 1) if b == branch), None)
 
     def merged(self, branch, commit, base):
         return self.squash
+
+    def check(self, commit, state, text):
+        self.checks.append((commit, state, text))
 
     def create(self, branch, base, title, body):
         self.made.append(branch)
@@ -204,6 +207,61 @@ class TestDelivery:
         assert last.code_version == merged and kinds(flow).count("test") == 3
         assert flow.advance("PAY-101").state == "MERGED_ON_GITHUB" and kinds(flow).count("test") == 3
 
+    def test_check_follows_main(self, flow):
+        # Sample: The PR is green. Main gets a note, then a test that fails, then no such test. Check green, pending and green, pending and red, pending and green. A second look sends nothing.
+        repo = flow.repository
+        stage, states = flow.advance("PAY-101"), lambda: [state for _, state, _ in flow.pulls.checks]
+        assert states() == ["success"] and repo.head()[:7] in flow.pulls.checks[0][2]
+        assert flow.advance("PAY-101") == stage and states() == ["success"] and kinds(flow).count("test") == 2
+        push(repo, "notes.txt", "New")
+        assert flow.advance("PAY-101") == stage and states()[1:] == ["pending", "success"]
+        good = repo.head()
+        push(repo, "tests/test_new.py",
+             "import unittest\nclass N(unittest.TestCase):\n    def test_n(self):\n        self.fail('no')\n")
+        assert flow.advance("PAY-101").state == "MERGE_TEST_FAILED" and states()[3:] == ["pending", "failure"]
+        assert repo.advance_main(good, repo.head())
+        assert flow.advance("PAY-101") == stage and states()[5:] == ["pending", "success"]
+        assert flow.advance("PAY-101") == stage and len(states()) == 7 and kinds(flow).count("test") == 4
+        assert {commit for commit, _, _ in flow.pulls.checks} == {stage.commit} and flow.tickets.closed == {}
+
+    def test_check_conflict(self, flow):
+        # Sample: Main changes the same line as the fix. Check a red check, MERGE_CONFLICT and no new box.
+        flow.advance("PAY-101")
+        push(flow.repository, "refund.py", BUG.replace("rows.append", "rows.insert(0, ") + "# x\n")
+        assert flow.advance("PAY-101").state == "MERGE_CONFLICT"
+        assert flow.pulls.checks[-1][1] == "failure" and kinds(flow).count("test") == 2
+
+    def test_main_changes_during_check(self, flow, monkeypatch):
+        # Sample: Main gets a second commit during the merge test. Check that the first result gives no green check.
+        flow.advance("PAY-101")
+        push(flow.repository, "one.txt", "1")
+        real, left = flow._result, [1]
+
+        def result(row, commit):
+            if left and row.code_version == commit and flow.pulls.checks[-1][1] == "pending":
+                left.pop()
+                push(flow.repository, "two.txt", "2")
+            return real(row, commit)
+
+        monkeypatch.setattr(flow, "_result", result)
+        assert flow.advance("PAY-101").state == "WAITING" and flow.pulls.checks[-1][1] == "pending"
+        assert flow.advance("PAY-101").state == "WAITING_REVIEW" and flow.pulls.checks[-1][1] == "success"
+        assert flow.repository.head()[:7] in flow.pulls.checks[-1][2]
+
+    @pytest.mark.parametrize("decision", ["ACCEPTED", "REFUSED"])
+    def test_review_of_last_box(self, flow, decision):
+        # Sample: Main gets a note. The last box tests the merge. Priya accepts its finding. Check MERGED. She refuses it. Check REFUSED and a red check.
+        flow.advance("PAY-101")
+        push(flow.repository, "notes.txt", "New")
+        flow.advance("PAY-101")
+        box = flow.store.rows("execution", "pay", kind="delivery.test")[-1]
+        finding = flow.store.one("finding", "pay", execution_id=box.id)
+        flow.store.review(Review(tenant="pay", id="R-1", finding_id=finding.id, finding_digest=finding.digest,
+                                 decision=decision, reviewer="priya", reason="Read", created_at=utc_now()))
+        assert flow.advance("PAY-101").state == ("MERGED" if decision == "ACCEPTED" else "REFUSED")
+        assert flow.pulls.checks[-1][1] == ("success" if decision == "ACCEPTED" else "failure")
+        assert kinds(flow).count("test") == 3
+
     def test_stop_after_merge(self, flow, monkeypatch):
         # Sample: Agencution merges PAY-101. Jira is not available. Main gets one more commit. Run again. Check MERGED, one closed ticket and no new box.
         stage, real, left = flow.advance("PAY-101"), flow.tickets.close, [1]
@@ -275,7 +333,7 @@ class TestDelivery:
         assert flow.advance("PAY-101").state == "WAITING_REVIEW"
         before, names, middle, inside, after = texts[0].split("```")
         assert names.split() == ["refund.py", "tests/test_refund.py"] and "Tests:" in middle
-        assert before.startswith("**Accept this in Agencution. Do not merge here.**")
+        assert before.startswith("**Merge when the check `agencution` is green.**")
         assert "@everyone" in inside and "@everyone" not in before + after
 
     def test_ticket_edit(self, flow):

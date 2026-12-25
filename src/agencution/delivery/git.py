@@ -28,6 +28,8 @@ class PullRequestPort(Protocol):
 
     def merged(self, branch: str, commit: str, base: str) -> str | None: ...
 
+    def check(self, commit: str, state: str, text: str) -> None: ...
+
 
 class GitError(RuntimeError):
     pass
@@ -184,6 +186,10 @@ class GitRepository:
         # Sample: Merge C-2 with a newer main. Return a commit with two parents. A conflict raises GitError.
         tree = self._git("merge-tree", "--write-tree", main, commit).decode().splitlines()[0]
         return self._git("commit-tree", tree, "-p", main, "-p", commit, "-m", message).decode().strip()
+
+    def same(self, one: str, two: str) -> bool:
+        # Sample: Main did not change after C-1. The merge M-1 has the same files as C-2. Return True.
+        return self._git("rev-parse", one + "^{tree}") == self._git("rev-parse", two + "^{tree}")
 
     def made(self, merged: str, commit: str, message: str) -> bool:
         # Sample: Agencution made M-1 from C-1 and C-2. Return True. Priya made M-2 on GitHub. Return False.

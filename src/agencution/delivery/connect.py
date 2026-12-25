@@ -102,6 +102,11 @@ class GitHubPulls:
                 return str(pull["merge_commit_sha"])
         return None
 
+    def check(self, commit: str, state: str, text: str) -> None:
+        # Sample: Set C-2 to success. The PR of C-2 shows a green check with the name agencution.
+        path = self._root.removesuffix("/pulls") + "/statuses/" + urllib.parse.quote(commit)
+        self._api.call("POST", path, {"state": state, "context": "agencution", "description": text[:140]})
+
 
 class GitHubTickets:
     def __init__(

@@ -52,6 +52,7 @@ def server():
             self.send(404, {})
 
         def do_POST(self):
+            state["path"] = self.path
             body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             if self.path.endswith("/comment"):
                 state["comments"].append(body)
@@ -100,6 +101,14 @@ class TestConnectors:
         assert pulls.merged("agencution/pay-101", "C-2", "main") == "S-2"
         assert pulls.merged("agencution/pay-101", "C-3", "main") is None
         assert state["query"] == {"head": ["acme:agencution/pay-101"], "state": ["closed"], "base": ["main"]}
+
+    def test_github_check(self, server):
+        # Sample: Set the commit C-2 to success with a long text. Check the address, the name and at most 140 characters.
+        url, state = server
+        GitHubPulls("acme/pay", "token", url).check("c2", "success", "x" * 200)
+        assert state["path"] == "/repos/acme/pay/statuses/c2"
+        sent = state["pulls"][0]
+        assert (sent["state"], sent["context"], len(sent["description"])) == ("success", "agencution", 140)
 
     def test_landed(self, tmp_path):
         # Sample: Main gets A-1, a merge M of C-2, and A-2. Look for C-2 and get M. A-1 gives A-1. The first commit gives itself. C-3 is not on main and gives None.

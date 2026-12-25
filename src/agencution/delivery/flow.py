@@ -65,6 +65,7 @@ class DeliveryFlow:
         self.max_starts, self.retry_seconds = max_starts, retry_seconds
         self.max_fixes, self.protected, self.low_risk = max_fixes, protected, low_risk
         self.stop: threading.Event | None = None
+        self.shown: dict[str, tuple[str, str]] = {}
 
     def _box(
         self, ticket: Ticket, kind: str, key: str, commit: str, spec: BoxSpec,
@@ -236,17 +237,22 @@ class DeliveryFlow:
             text = result.statement.replace("`", "'")
             old = self.repository.base(commit, self.repository.head())
             names = "\n".join(sorted(self.repository.changed(old, commit)))[:5000].replace("`", "'")
-            body = (f"**Accept this in Agencution. Do not merge here.**\n\nCommit {commit}\n\nChanged files:\n```\n{names}\n```\n\nTests:\n```\n{text}\n```\n\n"
+            body = (f"**Merge when the check `agencution` is green.**\n\nCommit {commit}\n\nChanged files:\n```\n{names}\n```\n\nTests:\n```\n{text}\n```\n\n"
                     f"Test box: {box.id}\nResult: {result.digest}")
             pull = self.pulls.create(branch, self.repository.main, f"{ticket.id}: {ticket.title}", body)
         if low_risk and result.status == "PROPOSED":
             self._review(result, self.controller.policy.name, "Low-risk change")
-        if result.status == "REFUSED":
+        reviews = self._reviews(box, result)
+        if "REFUSED" in reviews:
+            if not landed:
+                self._show(commit, "failure", "A person refused the result")
             return Stage("REFUSED", commit, pull,
                          "A person refused the result" + (", but main has the change" if landed else ""))
         if landed:
             return self._after(ticket, commit, landed, box, pull)
-        if not self._accepted(result):
+        if fault := self._check(ticket, commit, box, pull):
+            return fault
+        if not reviews & {"ACCEPTED"}:
             return Stage("WAITING_REVIEW", commit, pull)
         for _ in range(3):
             if landed := self._landed(branch, commit):
@@ -267,6 +273,49 @@ class DeliveryFlow:
             if self.repository.advance_main(merged, main):
                 return self._close(ticket, commit, pull)
         return Stage("WAITING", commit, pull, "The main branch moves too fast")
+
+    def _show(self, commit: str, state: str, text: str) -> None:
+        # Sample: The PR of C-2 is green for main C-1. Look again 30 s later. Send nothing.
+        if self.shown.get(commit) != (state, text):
+            self.pulls.check(commit, state, text)
+            self.shown[commit] = (state, text)
+
+    def _check(self, ticket: Ticket, commit: str, box: Execution, pull: str) -> Stage | None:
+        # Sample: Main did not change after the fix. Show green and start no box.
+        # Sample: Main gets C-9. Show pending. Test C-9 together with C-2. The tests pass. Show green for C-9.
+        # Sample: The tests fail. Show red and return MERGE_TEST_FAILED. Main gets C-10. Test again.
+        main = self.repository.head()
+        good = f"Tests passed together with {self.repository.main} {main[:7]}"
+        try:
+            merged = self.repository.merge(main, commit, f"Merge {ticket.id}")
+        except GitError as error:
+            self._show(commit, "failure", f"The change has a conflict with {self.repository.main} {main[:7]}")
+            return Stage("MERGE_CONFLICT", commit, pull, str(error))
+        if not self.repository.same(merged, commit):
+            if self.shown.get(commit) != ("success", good):
+                self._show(commit, "pending", f"Tests must pass together with {self.repository.main} {main[:7]}")
+            check = self._box(ticket, "delivery.test", f"merge:{merged}", merged, self.test, box, [])
+            if isinstance(check, Stage):
+                return replace(check, commit=merged, pull_request=pull)
+            proof = self._result(check, merged)
+            if proof is None or proof.data.get("passed") is not True:
+                self._show(commit, "failure", f"Tests failed together with {self.repository.main} {main[:7]}")
+                return Stage("MERGE_TEST_FAILED", merged, pull)
+        if self.repository.head() != main:
+            self._show(commit, "pending", f"{self.repository.main} changed during the test")
+            return Stage("WAITING", commit, pull, "The main branch changed during the test")
+        self._show(commit, "success", good)
+        return None
+
+    def _reviews(self, box: Execution, result: Finding) -> set[str]:
+        # Sample: Main changed after test box 1. Box 2 tests the merge. Priya accepts the finding of box 2. Return ACCEPTED.
+        found, known = {result.status}, {box.id}
+        for row in self.store.rows("execution", self.tenant, workflow_id=box.workflow_id, kind="delivery.test"):
+            if row.parent_id in known:
+                known.add(row.id)
+                if proof := self._result(row, row.code_version or ""):
+                    found.add(proof.status)
+        return found
 
     def _landed(self, branch: str, commit: str) -> str | None:
         # Sample: Priya merges the PR on GitHub. Return the commit on main. The PR is open. Return None.

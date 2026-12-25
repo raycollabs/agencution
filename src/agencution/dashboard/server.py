@@ -131,7 +131,7 @@ class Dashboard:
             rows.append(f"<tr><td>{escape(name)}<td class=state>{escape(stage.state)}<td>{pull}<td>{link}"
                         f"<td>{len(boxes)}<td>{cost:.4f}<td>{escape(stage.reason or '')}")
         return (
-            f"<h1>Deliveries of {escape(tenant)}</h1><p>To permit a merge, open the last box and accept its finding.</p>"
+            f"<h1>Deliveries of {escape(tenant)}</h1><p>Merge the pull request when its check is green. You can also open the last box and accept its finding. Agencution then merges.</p>"
             "<table><tr><th>Ticket<th>State<th>Change<th>Last box<th>Boxes<th>Cost USD<th>Reason</tr>"
             + "".join(rows) + "</table>"
         )

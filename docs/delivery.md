@@ -5,20 +5,35 @@
 1. A triage box writes one new test that fails because of the defect.
 2. A fix box corrects the code. It can use up to 3 boxes.
 3. A test box runs all tests on the exact commit. It has no model and no network.
-4. Agencution opens a pull request and waits.
-5. A person accepts the finding of the test box in the dashboard.
-6. A test box runs all tests on the merged commit. Agencution then merges it and closes the issue.
+4. Agencution opens a pull request. The check `agencution` shows the result of the tests.
+5. A person reads the change and merges the pull request when the check is green.
+6. A test box runs all tests on the merged commit. Agencution then closes the issue.
 
-Merge in the dashboard, not on GitHub. The dashboard tests the merged commit before it goes to `main`.
+## The check on the pull request
 
-If a person merges the pull request on GitHub, Agencution finds that commit and tests it after the merge. This works for a merge commit, a squash and a rebase. If the tests pass, it closes the issue and the state is `MERGED_ON_GITHUB`. If they fail, the state is `MERGE_TEST_FAILED`, the issue stays open, and `main` already has the fault. If a person adds a commit to the branch, the state is `BRANCH_CHANGED`.
+- Green: all tests pass on the change together with the present `main`.
+- Yellow: `main` changed, and a test box must run again.
+- Red: the tests fail, the change has a conflict with `main`, or a person refused the result.
+
+Agencution looks at `main` each 30 seconds. A green check can thus be 30 seconds old, or older if Agencution does not run. The text of the check has the commit of `main` that it tested.
+
+GitHub does not stop a merge without a green check. To make GitHub stop it, add a branch rule for `main`. Require the check `agencution`, and require that the branch has the newest `main`. A private repository can need a paid plan for this.
+
+## Merge
+
+There are two ways:
+
+- **On GitHub:** use the merge button. Agencution finds a merge commit, a squash or a rebase. The end state is `MERGED_ON_GITHUB`.
+- **In the dashboard:** accept the finding "Tests passed" of the last test box. Agencution tests the merged commit, merges it and closes the issue. The end state is `MERGED`.
+
+After a merge on GitHub, Agencution tests the merged commit. If the tests pass, it closes the issue. If they fail, the state is `MERGE_TEST_FAILED`, the issue stays open, and `main` already has the fault. If a person adds a commit to the branch, the state is `BRANCH_CHANGED`.
 
 ## Set up
 
 Log in to Git for the repository first. Then set two variables in the terminal that runs Agencution:
 
 - `MODEL_KEY`: the key of the model server.
-- `GITHUB_TOKEN`: a token for issues and pull requests of this one repository.
+- `GITHUB_TOKEN`: a token for issues, pull requests and commit statuses of this one repository.
 
 Write `agencution.toml`:
 
