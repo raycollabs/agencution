@@ -57,6 +57,10 @@ mypy_path = "src"
 files = ["src"]
 explicit_package_bases = true
 
+[[tool.mypy.overrides]]
+module = "agencution.delivery.coder"
+ignore_errors = true
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra"

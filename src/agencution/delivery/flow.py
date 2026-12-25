@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 import tempfile
+import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -13,7 +14,13 @@ from typing import Any, Protocol
 from agencution.boxes import Actor, BoxSpec, Controller
 from agencution.boxes.controller import ENDED, ActionDeniedError
 from agencution.contracts.digest import canonical_digest
-from agencution.delivery.git import ChangeRefusedError, GitError, GitRepository, PullRequestPort
+from agencution.delivery.git import (
+    ChangeRefusedError,
+    GitError,
+    GitRepository,
+    PullRequestPort,
+    unsafe,
+)
 from agencution.records import DELETED, Execution, Finding, Review
 from agencution.stores import StoreConflictError, utc_now
 
@@ -57,6 +64,7 @@ class DeliveryFlow:
         self.tenant, self.triage, self.fix, self.test = tenant, triage, fix, test
         self.max_starts, self.retry_seconds = max_starts, retry_seconds
         self.max_fixes, self.protected, self.low_risk = max_fixes, protected, low_risk
+        self.stop: threading.Event | None = None
 
     def _box(
         self, ticket: Ticket, kind: str, key: str, commit: str, spec: BoxSpec,
@@ -64,6 +72,9 @@ class DeliveryFlow:
     ) -> Execution | Stage:
         # Sample: Run test box 1 again after a crash. Return the stored box and start no second one.
         # Sample: Docker does not start test box 1. Return WAITING. Call again after 30 s. Start test box 2.
+        # Sample: A person stops "agencution serve". The present box ends. Start no other box.
+        if self.stop and self.stop.is_set():
+            return Stage("WAITING", reason="The controller stops")
         with tempfile.TemporaryDirectory(prefix="delivery-", dir=self.controller.staging) as name:
             source = Path(name) / "in"
             self.repository.export(commit, source / "repo")
@@ -116,6 +127,27 @@ class DeliveryFlow:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(self.controller.artifacts.get(self.tenant, item.digest))
 
+    def _proof(self, known: list[Finding], base: str) -> dict[str, bytes]:
+        # Sample: Triage wrote tests/test_pay_101.py. Return it. The name ../x or refund.py raises ValueError.
+        found = {}
+        for data in (f.data for f in known if f.kind == "DEFECT" and "test_code" in f.data):
+            name, code = data.get("test_file"), data["test_code"]
+            if not isinstance(name, str) or not isinstance(code, str) or unsafe(name) or self.repository.holds(base, name):
+                raise ValueError("The test of the triage box has a wrong name or text")
+            found[name] = code.encode("utf-8", "replace")
+        return found
+
+    @staticmethod
+    def _put(change: Path, proof: dict[str, bytes]) -> None:
+        # Sample: Fix box 1 made the triage test empty. Put the full test back before the commit.
+        # Sample: Fix box 1 wrote a file with the name tests. Raise ChangeRefusedError. An empty change stays empty.
+        for name, code in proof.items() if any(change.iterdir()) else ():
+            try:
+                (change / name).parent.mkdir(parents=True, exist_ok=True)
+                (change / name).write_bytes(code)
+            except OSError:
+                raise ChangeRefusedError("The change blocks the test of the triage box") from None
+
     def _keep(self, ticket: Ticket) -> str:
         # Sample: Store the text of PAY-101 as a file. Return its SHA-256.
         data = json.dumps(asdict(ticket), sort_keys=True).encode()
@@ -155,7 +187,11 @@ class DeliveryFlow:
             return Stage("FAILED", reason=f"triage {parent.state} {parent.reason_code}")
         known = self._findings(parent)
         if not any(f.kind == "DEFECT" for f in known):
-            return Stage("NOT_REPRODUCED")
+            return Stage("NOT_REPRODUCED", reason=known[0].statement[:300] if known else None)
+        try:
+            proof = self._proof(known, base)
+        except ValueError as error:
+            return Stage("FAILED", reason=str(error))
         for number in range(1, self.max_fixes + 1):
             fix = self._box(ticket, "delivery.fix", f"fix:{number}", base, self.fix, parent, known)
             if isinstance(fix, Stage):
@@ -168,9 +204,12 @@ class DeliveryFlow:
                 change.mkdir()
                 self._change(fix, change)
                 try:
+                    self._put(change, proof)
                     commit = self.repository.commit(
                         base, change, self.protected, f"{ticket.id}: {ticket.title}"
                     )
+                    if not all(self.repository.holds(commit, path) for path in proof):
+                        raise ChangeRefusedError("The change deletes the test of the triage box")
                 except ChangeRefusedError:
                     known += self._findings(fix)
                     continue
@@ -195,10 +234,15 @@ class DeliveryFlow:
         pull = self.pulls.find(branch)
         if pull is None:
             text = result.statement.replace("`", "'")
-            body = f"Commit {commit}\n\n```\n{text}\n```\n\nTest box: {box.id}\nResult: {result.digest}"
+            old = self.repository.base(commit, self.repository.head())
+            names = "\n".join(sorted(self.repository.changed(old, commit)))[:5000].replace("`", "'")
+            body = (f"Commit {commit}\n\nChanged files:\n```\n{names}\n```\n\nTests:\n```\n{text}\n```\n\n"
+                    f"Test box: {box.id}\nResult: {result.digest}")
             pull = self.pulls.create(branch, self.repository.main, f"{ticket.id}: {ticket.title}", body)
         if low_risk and result.status == "PROPOSED":
             self._review(result, self.controller.policy.name, "Low-risk change")
+        if result.status == "REFUSED":
+            return Stage("REFUSED", commit, pull, "A person refused the result")
         if not self._accepted(result):
             return Stage("WAITING_REVIEW", commit, pull)
         for _ in range(3):

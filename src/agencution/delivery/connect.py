@@ -92,3 +92,48 @@ class GitHubPulls:
     def create(self, branch: str, base: str, title: str, body: str) -> str:
         data = {"head": branch, "base": base, "title": title, "body": body}
         return str(self._api.call("POST", self._root, data)["html_url"])
+
+
+class GitHubTickets:
+    def __init__(
+        self, repository: str, token: str, url: str = "https://api.github.com", label: str = "agencution",
+    ) -> None:
+        # Sample: Connect to the issues of acme/pay. Ticket GH-7 is issue 7.
+        owner, _, name = repository.partition("/")
+        self._api, self.label = _Api(url, "Bearer " + token), label
+        self._root = f"/repos/{urllib.parse.quote(owner)}/{urllib.parse.quote(name)}/issues"
+
+    def _issue(self, ticket_id: str) -> tuple[str, Any]:
+        # Sample: Read GH-7. Return its path and content. GH-8 is a pull request. Raise ConnectorError.
+        number = ticket_id.removeprefix("GH-")
+        if number == ticket_id or not (number.isascii() and number.isdigit()):
+            raise ConnectorError("A GitHub ticket needs the form GH-7")
+        path = f"{self._root}/{int(number)}"
+        issue = self._api.call("GET", path)
+        if "pull_request" in issue:
+            raise ConnectorError("This number is a pull request")
+        return path, issue
+
+    def names(self) -> list[str]:
+        # Sample: Issue 7 has the label agencution. Issue 9 has no label. Return GH-7.
+        query = urllib.parse.urlencode({
+            "state": "open", "labels": self.label, "per_page": 100, "sort": "created", "direction": "asc"})
+        found = self._api.call("GET", f"{self._root}?{query}")
+        return [f"GH-{issue['number']}" for issue in found if "pull_request" not in issue]
+
+    def read(self, ticket_id: str) -> Ticket:
+        # Sample: Read GH-7 with an empty text. Return its title and an empty text.
+        _, issue = self._issue(ticket_id)
+        return Ticket(ticket_id, issue["title"], issue.get("body") or "")
+
+    def close(self, ticket_id: str, key: str, text: str) -> None:
+        # Sample: Close GH-7 two times. Check one comment and a closed issue.
+        path, issue = self._issue(ticket_id)
+        mark = f"agencution:{key}"
+        last = max(1, -(-int(issue.get("comments", 0)) // 100))
+        held = [c for page in range(max(1, last - 1), last + 1)
+                for c in self._api.call("GET", f"{path}/comments?per_page=100&page={page}")]
+        if not any(mark in str(c.get("body")) for c in held):
+            self._api.call("POST", path + "/comments", {"body": f"{text}\n\n{mark}"})
+        if issue["state"] != "closed":
+            self._api.call("PATCH", path, {"state": "closed", "state_reason": "completed"})

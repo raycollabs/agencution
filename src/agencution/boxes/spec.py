@@ -23,6 +23,7 @@ class BoxSpec:
     output_mb: int = 64
     allow_hosts: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
+    model_usd: float = 0
 
     def __post_init__(self) -> None:
         # Sample: Set seconds 0, cpus infinity, host "*" or port 0. Raise ValueError.
@@ -31,6 +32,8 @@ class BoxSpec:
             math.isfinite(limit) and limit > 0 for limit in limits
         ):
             raise ValueError("The box spec has an invalid image, command or limit")
+        if not math.isfinite(self.model_usd) or self.model_usd < 0:
+            raise ValueError("The model cost limit is not valid")
         if any(
             not HOST.fullmatch(host) or not 1 <= int(host.rsplit(":", 1)[1]) <= 65535
             for host in self.allow_hosts
@@ -39,7 +42,11 @@ class BoxSpec:
 
     @property
     def digest(self) -> str:
-        return canonical_digest(asdict(self))
+        # Sample: A box of an older version has no model limit. A limit of 0 gives the same digest as before.
+        held = asdict(self)
+        if not self.model_usd:
+            del held["model_usd"]
+        return canonical_digest(held)
 
 
 def folder_files(root: Path) -> dict[str, str]:

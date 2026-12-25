@@ -60,14 +60,18 @@ class DockerRuntime:
         except (OSError, subprocess.TimeoutExpired) as error:
             raise RuntimeUnavailableError(type(error).__name__) from None
 
-    def start(self, tenant: str, execution_id: str, spec: BoxSpec, source: Path) -> str:
+    def start(
+        self, tenant: str, execution_id: str, spec: BoxSpec, source: Path,
+        env: dict[str, str] | None = None, host: str | None = None,
+    ) -> str:
+        # Sample: Box E-1 has a model limit. Give its token in env. Permit the gateway host also.
         # Sample: Start box E-1 with network none, user 65534, read-only root and a 64 MB /out.
         name = self.name(tenant, execution_id)
         if "," in str(source):
             raise ValueError("The input path cannot contain a comma")
-        network, env = "none", dict(spec.env)
-        if spec.allow_hosts:
-            network = self._proxy(name, spec.allow_hosts)
+        network, env = "none", {**spec.env, **(env or {})}
+        if spec.allow_hosts or host:
+            network = self._proxy(name, spec.allow_hosts, host)
             address = f"http://{name}-proxy:3128"
             env.update(dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"), address))
         args = [
@@ -93,14 +97,15 @@ class DockerRuntime:
             raise RuntimeUnavailableError("docker run failed: " + text)
         return name
 
-    def _proxy(self, name: str, hosts: tuple[str, ...]) -> str:
+    def _proxy(self, name: str, hosts: tuple[str, ...], gateway: str | None = None) -> str:
         # Sample: Permit lake.example:443. Make an internal network with one proxy. Check that example.com is refused.
         if self.proxy_image is None:
             raise ValueError("This runtime has no egress proxy image")
         network, proxy = name + "-net", name + "-proxy"
         label = f"{LABEL}={self.namespace}"
         code = files("agencution.boxes").joinpath("proxy.py").read_text(encoding="utf-8")
-        private = ",".join(host for host in hosts if host in self.private_hosts)
+        private = ",".join([*(h for h in hosts if h in self.private_hosts), *([gateway] if gateway else [])])
+        hosts = (*hosts, gateway) if gateway else hosts
         for args in (
             ("network", "create", "--internal", "--label", label,
              "--opt", "com.docker.network.bridge.gateway_mode_ipv4=isolated", network),

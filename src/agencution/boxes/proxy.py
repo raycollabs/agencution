@@ -63,7 +63,7 @@ class Handler(socketserver.StreamRequestHandler):
             else:
                 self.wfile.write(b"HTTP/1.1 200 OK\r\n\r\n")
             both = [self.connection, peer]
-            while ready := select.select(both, [], [], 60)[0]:
+            while ready := select.select(both, [], [], 330)[0]:
                 for item in ready:
                     data = item.recv(65536)
                     if not data:

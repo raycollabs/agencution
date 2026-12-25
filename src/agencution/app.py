@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import secrets
 import sys
 import threading
@@ -21,12 +22,17 @@ from agencution.boxes import (
     RuntimeUnavailableError,
 )
 from agencution.dashboard import Dashboard, User
+from agencution.delivery import Deliveries, github_flow
+from agencution.gateway import Gateway, ModelRoute
 from agencution.stores import (
+    SqlStore,
     StoreConflictError,
     StoreUnavailableError,
     copy_store,
     open_store,
 )
+
+IMAGE = "python:3.13.7-slim-bookworm"
 
 
 def store_url(config: Path, data: dict[str, Any]) -> str:
@@ -58,6 +64,33 @@ def add_user(config: Path, name: str, roles: list[str]) -> str:
     return token
 
 
+def secret(data: dict[str, Any], name: str) -> str:
+    # Sample: Read key_env MODEL_KEY. Return its value. The variable is absent. Raise ValueError with its name only.
+    place = str(data[name])
+    if not (value := os.environ.get(place, "").strip()):
+        raise ValueError(f"The environment variable {place} is absent")
+    return value
+
+
+def open_gateway(store: SqlStore, data: dict[str, Any]) -> Gateway:
+    # Sample: Read name, url, prices and limits of [model]. The word day_usd is absent. Raise KeyError.
+    known = {"url", "name", "key_env", "input_usd", "output_usd", "cached_usd", "day_usd", "ticket_usd",
+             "options", "max_output", "max_calls", "bind", "address", "port"}
+    if unknown := set(data) - known:
+        raise ValueError("The [model] settings have an unknown name: " + ", ".join(sorted(unknown)))
+    route = ModelRoute(
+        url=str(data["url"]), name=str(data["name"]), key=secret(data, "key_env"),
+        input_usd=float(data["input_usd"]), output_usd=float(data["output_usd"]),
+        cached_usd=float(data["cached_usd"]) if "cached_usd" in data else None,
+        options=dict(data.get("options", {})), max_output=int(data.get("max_output", 8192)),
+    )
+    return Gateway(
+        store, route, day_usd=float(data["day_usd"]), workflow_usd=float(data["ticket_usd"]),
+        max_calls=int(data.get("max_calls", 200)), bind=data.get("bind"), address=data.get("address"),
+        port=int(data.get("port", 0)),
+    )
+
+
 class App:
     def __init__(self, path: Path, *, readonly: bool = False) -> None:
         # Sample: Read agencution.toml with store sqlite:work/a.db and template report. Open one controller.
@@ -75,11 +108,19 @@ class App:
         runtime = data.get("runtime", {})
         staging = (self.root / data.get("staging", "work/staging")).resolve()
         project = "agencution-" + hashlib.sha256(str(staging).encode()).hexdigest()[:12]
+        store = open_store(store_url(path, data), readonly=readonly)
+        self.deliveries: Deliveries | None = None
+        try:
+            gateway = open_gateway(store, data["model"]) if "model" in data and not readonly else None
+        except BaseException:
+            store.close()
+            raise
         self.controller = Controller(
-            open_store(store_url(path, data), readonly=readonly),
+            store,
             FolderArtifacts(self.root / data.get("artifacts", "work/artifacts")),
             DockerRuntime(
-                runtime.get("namespace", project), proxy_image=runtime.get("proxy_image"),
+                runtime.get("namespace", project),
+                proxy_image=runtime.get("proxy_image", IMAGE if gateway else None),
                 private_hosts=tuple(runtime.get("private_hosts", ())),
                 container_runtime=runtime.get("container_runtime"),
             ),
@@ -89,13 +130,40 @@ class App:
                 auto_accept_kinds=frozenset(rules.get("auto_accept", ())),
                 max_seconds=rules.get("max_seconds", 3600),
             ),
+            gateway=gateway,
         )
+        self.delivery: dict[str, Any] | None = data.get("delivery")
         self.max_active = int(data.get("max_active", 2))
         self.users = [
             User(u["id"], u["token_sha256"], frozenset(u.get("tenants", [self.tenant])),
                  frozenset(u.get("roles", ())))
             for u in [*data.get("users", ()), *read_users(users_path(path, data))]
         ]
+
+    def close(self) -> None:
+        # Sample: Close the gateway first, then the store.
+        if self.controller.gateway:
+            self.controller.gateway.close()
+        self.controller.store.close()
+
+    def deliver(self, stop: threading.Event) -> threading.Thread | None:
+        # Sample: The configuration has [delivery]. Start one thread for its tickets. Without it, return None.
+        if self.delivery is None:
+            return None
+        data = self.delivery
+        if self.controller.gateway is None:
+            raise ValueError("[delivery] needs the [model] settings")
+        if "METRIC" in self.controller.policy.auto_accept_kinds:
+            raise ValueError("With [delivery], auto_accept cannot have METRIC. A person must accept each merge")
+        flow = github_flow(
+            self.controller, self.tenant, data, (self.root / data.get("repository", "work/repo.git")).resolve(),
+            secret({"token_env": "GITHUB_TOKEN", **data}, "token_env"),
+        )
+        self.deliveries = Deliveries(flow, flow.tickets.names, float(data.get("poll_seconds", 30)))  # type: ignore[attr-defined]
+        thread = threading.Thread(
+            target=self.deliveries.work, args=(stop, lambda text: print(text, file=sys.stderr, flush=True)))
+        thread.start()
+        return thread
 
     def request(self, template: str, source: str, goal: str, key: str | None, actor: str) -> dict[str, Any]:
         # Sample: Request template report with input march. The input ../x raises ValueError.
@@ -279,8 +347,17 @@ def command(argv: list[str] | None = None) -> int:
             print(json.dumps(result, indent=1))
             return 0 if result["state"] in ("DESTROYED", "REQUESTED") else 1
         stop = threading.Event()
+        delivery = app.deliver(stop)
         worker = threading.Thread(target=app.work, args=(stop,))
-        board = Dashboard(app.controller, app.users, port=args.port)
+        try:
+            board = Dashboard(app.controller, app.users, port=args.port)
+        except BaseException:
+            stop.set()
+            if delivery:
+                delivery.join()
+            raise
+        if app.deliveries:
+            board.stages = {app.tenant: app.deliveries.stages}
         worker.start()
         board.start()
         print("Dashboard: " + board.url, file=sys.stderr, flush=True)
@@ -294,10 +371,12 @@ def command(argv: list[str] | None = None) -> int:
         finally:
             stop.set()
             worker.join()
+            if delivery:
+                delivery.join()
             board.close()
         return 0
     finally:
-        app.controller.store.close()
+        app.close()
 
 
 if __name__ == "__main__":

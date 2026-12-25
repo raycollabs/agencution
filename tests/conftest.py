@@ -4,8 +4,11 @@ import json
 import os
 import secrets
 import subprocess
+import threading
 import time
 from dataclasses import replace
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
 
 import pytest
 
@@ -16,6 +19,7 @@ from agencution.records import (
 )
 
 from agencution.boxes import Controller, DockerRuntime, FolderArtifacts, Policy
+from agencution.gateway import Gateway, ModelRoute
 from agencution.stores import FilesystemStore, PostgresStore, SqliteStore
 
 NOW = "2026-12-24T10:00:00Z"
@@ -192,3 +196,56 @@ def build(make, tmp_path):
     yield new
     for name in runtime.names():
         runtime.destroy(name)
+
+
+@pytest.fixture
+def model():
+    # Sample: Start a local model server. It keeps each request and answers with the next item of its script.
+    state = SimpleNamespace(seen=[], keys=[], script=[], usage={
+        "prompt_tokens": 1000, "prompt_cache_hit_tokens": 400, "completion_tokens": 100, "total_tokens": 1100})
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *_):
+            return
+
+        def do_POST(self):
+            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            state.seen.append(body)
+            state.keys.append(self.headers["Authorization"])
+            step = state.script.pop(0) if state.script else "Hello"
+            step = step(body) if callable(step) else step
+            if step == "cut":
+                return self.connection.close()
+            code = step if isinstance(step, int) else 200
+            message = {"role": "assistant", "content": step} if isinstance(step, str) else {
+                "role": "assistant", "content": None, "tool_calls": [{"id": f"c{len(state.seen)}", "type": "function",
+                "function": {"name": step[0], "arguments": json.dumps(step[1])}}]} if code == 200 else {}
+            data = json.dumps({"choices": [{"message": message}], "usage": state.usage}).encode()
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    web = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=web.serve_forever, daemon=True).start()
+    state.url = f"http://127.0.0.1:{web.server_address[1]}"
+    yield state
+    web.shutdown()
+    web.server_close()
+
+
+@pytest.fixture
+def gateway(model):
+    opened = []
+
+    def build(store, **limits):
+        # Sample: Price 0.30, 0.006 and 1.20 USD for 1 million tokens. Permit 1 USD in 24 hours and 0.50 USD for one ticket.
+        # Sample: The tests run in a container. Set AGENCUTION_TEST_ADDRESS to its address, so that boxes reach the gateway.
+        route = ModelRoute(model.url, "flash", "sk-real-key", 0.30, 1.20, 0.006, {"thinking": {"type": "disabled"}})
+        address = os.environ.get("AGENCUTION_TEST_ADDRESS")
+        opened.append(Gateway(store, route, **{"day_usd": 1, "workflow_usd": 0.5, "bind": address, "address": address, **limits}))
+        return opened[-1]
+
+    yield build
+    for item in opened:
+        item.close()

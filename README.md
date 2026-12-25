@@ -12,6 +12,7 @@ Status: alpha. No package is released yet.
 | `agencution.boxes` | Run a command in a Docker container with no network by default. |
 | `agencution.stores` | Keep records in files, SQLite or PostgreSQL. |
 | `agencution.dashboard` | Show boxes. Let an operator approve, stop, add time, accept, refuse and delete with a reason. List failed boxes that have no retry. |
+| `agencution.gateway` | Give a box access to one model. Hold the key outside the box and stop at a cost limit. |
 | `agencution.delivery` | Move a ticket through fix, test, review, merge test and merge. Connect to Jira and GitHub. |
 
 ## Quick start
@@ -53,6 +54,7 @@ The controller checks this file and adds the records in one transaction. The box
 
 ## Documents
 
+- [Automatic delivery with a model](docs/delivery.md)
 - [Records and shared table access](docs/records.md)
 - [Box safety and its limits](docs/sandbox.md)
 - [Turn and tool contracts](docs/design.md)

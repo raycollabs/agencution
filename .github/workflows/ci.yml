@@ -66,4 +66,4 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -e ".[dev]"
-      - run: python -m pytest -q tests/turns tests/tools tests/conformance tests/records tests/stores tests/boxes/test_values.py tests/test_packaging.py
+      - run: python -m pytest -q tests/turns tests/tools tests/conformance tests/records tests/stores tests/boxes/test_values.py tests/test_packaging.py tests/gateway/test_gateway.py::TestGateway

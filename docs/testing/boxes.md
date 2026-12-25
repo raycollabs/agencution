@@ -20,4 +20,6 @@ Each test function has a sample walkthrough comment in its source.
 | `tests/cases/test_change.py` | TestProtectedPaths, TestBranch | Protected files, file modes and commits of a person |
 | `tests/cases/test_names.py` | TestNames | Other names of protected files, wrong settings and hidden changes |
 | `tests/cases/` | TestCareer, TestBulk, TestLake, TestDelivery, TestConnectors | The four user cases, and the Jira and GitHub connectors against a local server |
+| `tests/gateway/test_gateway.py` | TestGateway, TestGatewayBox | Exact cost, three limits, lost replies, refused requests, and the key outside the box |
+| `tests/cases/test_coder.py` | TestCoder, TestDeliveries, TestGitHubTickets, TestSettings | The agent with a model server that follows a script, automatic deliveries, and clear errors |
 | `tests/app/test_app.py` | TestCommandLine, TestMcp | Commands and agent tools |

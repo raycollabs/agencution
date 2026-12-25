@@ -25,6 +25,7 @@ from agencution.boxes.docker import (
 from agencution.boxes.spec import BoxSpec, folder_digest
 from agencution.boxes.submit import SECRETS, ManifestError, submit
 from agencution.contracts.digest import canonical_digest
+from agencution.gateway import Gateway
 from agencution.records import DELETED, Execution, ExecutionEvent, OutboxItem, Review
 from agencution.stores import (
     Insert,
@@ -78,12 +79,13 @@ class Controller:
     def __init__(
         self, store: SqlStore, artifacts: FolderArtifacts, runtime: DockerRuntime,
         staging: str | Path, policy: Policy, *, name: str = "", lease_seconds: float = 30,
+        gateway: Gateway | None = None,
     ) -> None:
         # Sample: Make controller C-1 with a lease of 30 s. It renews each lease while a box runs.
         self.store, self.artifacts, self.runtime = store, artifacts, runtime
         self.staging, self.policy = Path(staging).resolve(), policy
         self.name = name or "controller-" + secrets.token_hex(4)
-        self.lease_seconds = lease_seconds
+        self.lease_seconds, self.gateway = lease_seconds, gateway
         self.staging.mkdir(parents=True, exist_ok=True)
         self.staging.chmod(0o700)
         self.mine: set[tuple[str, str]] = set()
@@ -137,6 +139,8 @@ class Controller:
         # Sample: Request box E-1 with key K-1 two times. Return the same box. Copy its input one time.
         if spec.seconds > self.policy.max_seconds:
             raise ActionDeniedError("The box needs more time than the policy permits")
+        if spec.model_usd and self.gateway is None:
+            raise ValueError("This box needs a model, and the project has no [model] settings")
         if goal == DELETED:
             raise ValueError("This goal is reserved for deleted boxes")
         text = canonical_digest([tenant, request_key]) if request_key else secrets.token_hex(32)
@@ -158,6 +162,7 @@ class Controller:
                     attempt=parent.attempt + 1 if parent and parent.kind == kind else 1,
                     spec_digest=spec.digest, input_digest=folder_digest(part / "in"),
                     code_version=code_version, created_at=utc_now(),
+                    model_version=self.gateway.route.name if spec.model_usd and self.gateway else None,
                 )
                 reason = self.policy.name if state == "APPROVED" else None
                 event = self._event(tenant, execution_id, "REQUESTED", state, actor.id, reason,
@@ -408,12 +413,22 @@ class Controller:
         stop, done, more = threading.Event(), threading.Event(), [0]
         beat = threading.Thread(target=self._beat, args=(row, stop, done, more), daemon=True)
         beat.start()
+        access = None
         try:
             try:
-                self.runtime.start(row.tenant, row.id, spec, folder / "in")
+                if spec.model_usd:
+                    if self.gateway is None:
+                        raise ValueError("The project has no [model] settings")
+                    access = self.gateway.grant(row, spec.model_usd)
+                    self.runtime.start(
+                        row.tenant, row.id, spec, folder / "in", access.env, self.gateway.host)
+                else:
+                    self.runtime.start(row.tenant, row.id, spec, folder / "in")
             except (RuntimeUnavailableError, ValueError) as error:
                 return self._fail(row, "START_FAILED", str(error))
             result = self.runtime.run(name, spec, stop, lambda: more[0])
+            if access and self.gateway:
+                self.gateway.end(access)
             log = result.log.decode(errors="replace")
             for pattern in SECRETS:
                 log = pattern.sub(b"[REDACTED]", log.encode()).decode(errors="replace")
@@ -426,6 +441,8 @@ class Controller:
                 return self._fail(row, "OUTPUT_REFUSED", str(error))
             (folder / "part").replace(folder / "out")
         finally:
+            if access and self.gateway:
+                self.gateway.end(access)
             done.set()
             beat.join()
         self.store.write(*self._move(row, "SUBMITTING", self.name))

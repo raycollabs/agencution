@@ -224,6 +224,16 @@ class SqlStore:
         found = self.rows(table, tenant, limit=1, **where)
         return found[0] if found else None
 
+    def cost(self, tenant: str | None, *, workflow_id: str | None = None, since: str | None = None) -> int:
+        # Sample: Ticket PAY-101 has boxes of 0.02 and 0.03 USD. Return 50000 millionths of 1 USD.
+        where = {k: v for k, v in (("tenant", tenant), ("workflow_id", workflow_id)) if v is not None}
+        test, args = self._where(where)
+        if since is not None:
+            test += (" AND " if test else "") + f"started_at >= {self.mark}"
+            args.append(_stored("started_at", since))
+        sql = f"SELECT coalesce(sum(cost_usd_micros), 0) FROM {self.prefix}execution WHERE {test or '1 = 1'}"
+        return int(self._read("execution", sql, args)[0][0])
+
     def tenants(self) -> list[str]:
         # Sample: Hold boxes of oil and gas. Return gas and oil.
         sql = f"SELECT DISTINCT tenant FROM {self.prefix}execution ORDER BY tenant"

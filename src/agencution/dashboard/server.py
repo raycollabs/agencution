@@ -63,6 +63,7 @@ class Dashboard:
             raise ValueError("Use a TLS proxy for access from another computer")
         self.controller, self.store, self.users = controller, controller.store, users
         self.sessions: dict[str, Session] = {}
+        self.stages: dict[str, dict[str, Any]] = {}
         self.lock = threading.Lock()
         self.server = ThreadingHTTPServer((host, port), self._handler())
         self.server.daemon_threads = True
@@ -117,6 +118,24 @@ class Dashboard:
             f"<th>Reason<th>Attempt<th>Cost USD<th>Created UTC</tr>{rows}</table>"
         )
 
+    def deliveries(self, tenant: str) -> str:
+        # Sample: GH-7 waits for a review and used 0.03 USD. Show its state, its pull request, the cost and its test box.
+        rows = []
+        for name, stage in sorted(dict(self.stages.get(tenant, {})).items()):
+            boxes = self.store.rows("execution", tenant, workflow_id="delivery:" + name, newest=True)
+            last = next((b for b in boxes if b.kind == "delivery.test"), boxes[0] if boxes else None)
+            url = stage.pull_request or ""
+            pull = f"<a href='{escape(url)}' rel=noreferrer>Pull request</a>" if url.startswith("https://") else escape(url)
+            link = f"<a href='/box?{escape(urlencode({'tenant': tenant, 'id': last.id}))}'>{escape(last.kind)}</a>" if last else ""
+            cost = sum(b.cost_usd_micros for b in boxes) / 1_000_000
+            rows.append(f"<tr><td>{escape(name)}<td class=state>{escape(stage.state)}<td>{pull}<td>{link}"
+                        f"<td>{len(boxes)}<td>{cost:.4f}<td>{escape(stage.reason or '')}")
+        return (
+            f"<h1>Deliveries of {escape(tenant)}</h1><p>To permit a merge, open the last box and accept its finding.</p>"
+            "<table><tr><th>Ticket<th>State<th>Change<th>Last box<th>Boxes<th>Cost USD<th>Reason</tr>"
+            + "".join(rows) + "</table>"
+        )
+
     def _form(self, session: Session, tenant: str, item: str, action: str, digest: str = "") -> str:
         fields = {"csrf": session.csrf, "tenant": tenant, "id": item, "digest": digest}
         hidden = "".join(
@@ -134,6 +153,7 @@ class Dashboard:
         page = [
             f"<h1>Box {escape(row.id)}</h1><p class=state>{escape(row.state)}</p>"
             f"<p>{escape(row.goal)}</p><p>Request digest: {digest}</p>"
+            f"<p>Model: {escape(row.model_version or 'None')}. Cost: {row.cost_usd_micros / 1_000_000:.6f} USD</p>"
         ]
         operator = "operator" in session.user.roles
         if operator and row.state == "REQUESTED":
@@ -317,6 +337,8 @@ class Dashboard:
                     body = app.boxes(session, tenant)
                 elif url.path == "/failed":
                     body = app.boxes(session, tenant, dead=True)
+                elif url.path == "/deliveries":
+                    body = app.deliveries(tenant)
                 elif url.path == "/box":
                     body = app.box(session, tenant, query.get("id", ""))
                 elif url.path == "/search":
@@ -326,7 +348,8 @@ class Dashboard:
                 links = "".join(
                     f"<a href='/?tenant={quote(t)}'>{escape(t)}</a>"
                     f"<a href='/failed?tenant={quote(t)}'>{escape(t)} failed</a>"
-                    f"<a href='/search?tenant={quote(t)}'>{escape(t)} findings</a>" for t in tenants
+                    f"<a href='/search?tenant={quote(t)}'>{escape(t)} findings</a>"
+                    f"<a href='/deliveries?tenant={quote(t)}'>{escape(t)} deliveries</a>" for t in tenants
                 )
                 leave = (
                     f"<form method=post action=/logout><input type=hidden name=csrf value='{session.csrf}'>"

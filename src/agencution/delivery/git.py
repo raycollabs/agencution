@@ -36,7 +36,7 @@ def _fold(name: str) -> str:
     return unicodedata.normalize("NFC", name).casefold()
 
 
-def _unsafe(name: str) -> bool:
+def unsafe(name: str) -> bool:
     # Sample: Read GITHUB~1/ci.yml, ".github./x" or a name with a hidden character. Return True.
     return not name.isprintable() or any(
         part in ("", ".", "..") or part != part.rstrip(". ") or set(part) & set('\\:')
@@ -50,7 +50,7 @@ def _guards(protected: tuple[str, ...]) -> list[str]:
     for entry in protected:
         name = entry.removesuffix("/")
         last = name.removeprefix("**/")
-        if _unsafe(last) or (last != name and "/" in last):
+        if unsafe(last) or (last != name and "/" in last):
             raise ValueError(f"The protected path is not valid: {entry!r}")
         found.append(_fold(name))
     return found
@@ -125,6 +125,10 @@ class GitRepository:
         raw = self._git("diff-tree", "-r", "-z", "--no-renames", "--name-only", old, new)
         return {os.fsdecode(name) for name in raw.split(b"\0") if name}
 
+    def holds(self, commit: str, name: str) -> bool:
+        # Sample: Commit C-1 has refund.py. Return True. It has no tests/test_gh_7.py. Return False.
+        return bool(self._git("ls-tree", "--full-tree", commit, "--", ":(literal)" + name))
+
     def base(self, one: str, two: str) -> str:
         return self._git("merge-base", one, two).decode().strip()
 
@@ -157,7 +161,7 @@ class GitRepository:
                 if name == DELETED:
                     lines += [f"0 {'0' * 40}\t{gone}" for gone in self._deleted(path)]
                     continue
-                if _unsafe(name):
+                if unsafe(name):
                     raise ChangeRefusedError("The change has an unsafe path")
                 blob = self._git("hash-object", "-w", "--stdin", data=path.read_bytes())
                 mode = "100755" if name in scripts else "100644"
