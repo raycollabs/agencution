@@ -185,6 +185,14 @@ class GitRepository:
         tree = self._git("merge-tree", "--write-tree", main, commit).decode().splitlines()[0]
         return self._git("commit-tree", tree, "-p", main, "-p", commit, "-m", message).decode().strip()
 
+    def made(self, merged: str, commit: str, message: str) -> bool:
+        # Sample: Agencution made M-1 from C-1 and C-2. Return True. Priya made M-2 on GitHub. Return False.
+        try:
+            first = self._git("rev-parse", "--verify", merged + "^1").decode().strip()
+            return self.merge(first, commit, message) == merged
+        except GitError:
+            return False
+
     def _tip(self, name: str) -> str:
         # Sample: The branch is absent. Return an empty text.
         if self.remote:

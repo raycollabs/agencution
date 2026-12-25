@@ -236,7 +236,7 @@ class DeliveryFlow:
             text = result.statement.replace("`", "'")
             old = self.repository.base(commit, self.repository.head())
             names = "\n".join(sorted(self.repository.changed(old, commit)))[:5000].replace("`", "'")
-            body = (f"Commit {commit}\n\nChanged files:\n```\n{names}\n```\n\nTests:\n```\n{text}\n```\n\n"
+            body = (f"**Accept this in Agencution. Do not merge here.**\n\nCommit {commit}\n\nChanged files:\n```\n{names}\n```\n\nTests:\n```\n{text}\n```\n\n"
                     f"Test box: {box.id}\nResult: {result.digest}")
             pull = self.pulls.create(branch, self.repository.main, f"{ticket.id}: {ticket.title}", body)
         if low_risk and result.status == "PROPOSED":
@@ -276,7 +276,8 @@ class DeliveryFlow:
         return found
 
     def _after(self, ticket: Ticket, commit: str, landed: str, box: Execution, pull: str) -> Stage:
-        # Sample: Main has M-1 with the fix. Test M-1. The tests pass. Close PAY-101.
+        # Sample: Priya made M-1 on GitHub. Test M-1. The tests pass. Close PAY-101. Return MERGED_ON_GITHUB.
+        # Sample: Agencution made M-1 and then stopped. Start again. Return MERGED.
         # Sample: M-1 has a test that fails. Return MERGE_TEST_FAILED. PAY-101 stays open.
         check = self._box(ticket, "delivery.test", f"merge:{landed}", landed, self.test, box, [])
         if isinstance(check, Stage):
@@ -284,7 +285,9 @@ class DeliveryFlow:
         proof = self._result(check, landed)
         if proof is None or proof.data.get("passed") is not True:
             return Stage("MERGE_TEST_FAILED", landed, pull, "Main already has this commit")
-        return self._close(ticket, commit, pull)
+        if self.repository.made(landed, commit, f"Merge {ticket.id}"):
+            return self._close(ticket, commit, pull)
+        return self._close(ticket, commit, pull, "MERGED_ON_GITHUB")
 
     def _accepted(self, result: Finding) -> bool:
         return self.store.one("review", self.tenant, finding_id=result.id, decision="ACCEPTED") is not None
@@ -294,10 +297,10 @@ class DeliveryFlow:
         base = self.repository.base(main, commit)
         return sorted(self.repository.changed(base, main) & self.repository.changed(base, commit))
 
-    def _close(self, ticket: Ticket, commit: str, pull: str) -> Stage:
+    def _close(self, ticket: Ticket, commit: str, pull: str, state: str = "MERGED") -> Stage:
         key = canonical_digest([ticket.id, commit])
-        self.tickets.close(ticket.id, key, f"Merged {commit} from {pull}")
-        return Stage("MERGED", commit, pull)
+        self.tickets.close(ticket.id, key, f"{state}: {commit} from {pull}")
+        return Stage(state, commit, pull)
 
     def _review(self, result: Finding, reviewer: str, reason: str) -> None:
         self.store.review(Review(

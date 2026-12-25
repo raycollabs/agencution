@@ -199,10 +199,28 @@ class TestDelivery:
             merged = repo.merge(repo.head(), stage.commit, "On GitHub") if way == "merge" else stage.commit
         assert repo.advance_main(merged, repo.head())
         push(repo, "late.txt", "Late")
-        assert flow.advance("PAY-101").state == "MERGED" and len(flow.tickets.closed) == 1
+        assert flow.advance("PAY-101").state == "MERGED_ON_GITHUB" and len(flow.tickets.closed) == 1
         last = flow.store.rows("execution", "pay", kind="delivery.test")[-1]
         assert last.code_version == merged and kinds(flow).count("test") == 3
-        assert flow.advance("PAY-101").state == "MERGED" and kinds(flow).count("test") == 3
+        assert flow.advance("PAY-101").state == "MERGED_ON_GITHUB" and kinds(flow).count("test") == 3
+
+    def test_stop_after_merge(self, flow, monkeypatch):
+        # Sample: Agencution merges PAY-101. Jira is not available. Main gets one more commit. Run again. Check MERGED, one closed ticket and no new box.
+        stage, real, left = flow.advance("PAY-101"), flow.tickets.close, [1]
+        flow.approve("PAY-101", stage.commit, PRIYA, "Good")
+
+        def close(*args):
+            if left:
+                left.pop()
+                raise ConnectionError("Jira is not available")
+            real(*args)
+
+        monkeypatch.setattr(flow.tickets, "close", close)
+        with pytest.raises(ConnectionError):
+            flow.advance("PAY-101")
+        push(flow.repository, "late.txt", "Late")
+        assert flow.advance("PAY-101").state == "MERGED"
+        assert len(flow.tickets.closed) == 1 and kinds(flow).count("test") == 3
 
     def test_fault_after_merge_on_github(self, flow):
         # Sample: Main has a test that fails. Priya merges the PR on GitHub and accepts the finding. Check MERGE_TEST_FAILED and an open ticket.
@@ -257,6 +275,7 @@ class TestDelivery:
         assert flow.advance("PAY-101").state == "WAITING_REVIEW"
         before, names, middle, inside, after = texts[0].split("```")
         assert names.split() == ["refund.py", "tests/test_refund.py"] and "Tests:" in middle
+        assert before.startswith("**Accept this in Agencution. Do not merge here.**")
         assert "@everyone" in inside and "@everyone" not in before + after
 
     def test_ticket_edit(self, flow):

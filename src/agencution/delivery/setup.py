@@ -16,7 +16,7 @@ from agencution.delivery.flow import PROTECTED, DeliveryFlow, Stage
 from agencution.delivery.git import GitRepository
 
 KINDS = ("delivery.triage", "delivery.fix", "delivery.test")
-LAST = frozenset({"MERGED", "FAILED", "NOT_REPRODUCED", "FIX_LIMIT", "REFUSED", "DELETED"})
+LAST = frozenset({"MERGED", "MERGED_ON_GITHUB", "FAILED", "NOT_REPRODUCED", "FIX_LIMIT", "REFUSED", "DELETED"})
 NAMES = frozenset({
     "github", "repository", "main", "label", "token_env", "image", "test_command", "test_file", "test_seconds",
     "box_seconds", "memory_mb", "triage_usd", "fix_usd", "max_fixes", "max_turns", "max_tokens", "poll_seconds",
