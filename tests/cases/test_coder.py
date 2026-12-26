@@ -129,10 +129,17 @@ class TestCoder:
         assert "It expects 9 rows" in first and ", 9)" in first
         assert show(flow, stage.commit, "tests/test_gh_7.py") == PROOF
 
+    def test_accept_test(self, flow, model):
+        # Sample: The agent accepts before it has a test. Then its test fails and it says "no defect". Check two hints. It accepts the test. Check WAITING_REVIEW.
+        model.script = [("accept_test", {}), SUBMIT, ("no_defect", {"reason": "It fails"}), ("accept_test", {}), GOOD, DONE]
+        assert flow.advance("GH-7").state == "WAITING_REVIEW", notes(flow)
+        assert "submit_test first" in told_last(model.seen[1])["content"] and "your last test fails" in told_last(model.seen[3])["content"]
+
     def test_few_turns_left(self, flow, model):
         # Sample: The agent has 12 turns and reads files only. Check one message about 10 turns after turn 2. Check FAILED.
         model.script = [("list_files", {})] * 12
-        assert flow.advance("GH-7").state == "FAILED"
+        stage = flow.advance("GH-7")
+        assert stage.state == "FAILED" and "list_files 12" in stage.reason
         sent = [sum("10 turns left" in str(m["content"]) for m in body["messages"]) for body in model.seen]
         assert sent == [0, 0] + [1] * 10
 

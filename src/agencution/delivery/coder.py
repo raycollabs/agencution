@@ -37,6 +37,7 @@ TRIAGE = [*READ, tool(
     "submit_test", "Give a complete test file that shows the defect. It must fail now and pass after the correction.",
     code="Complete text of the test file", title="Defect in one short sentence",
     statement="Cause and effect of the defect, with file and function names"),
+    tool("accept_test", "Accept the last test of submit_test. Use this when its failure shows the defect of the ticket."),
     tool("no_defect", "Use this only if the described behaviour is correct or you cannot reproduce it.",
          reason="Reason")]
 FIX = [*READ,
@@ -137,12 +138,13 @@ def work(name, args):
 
 def talk(messages, tools, settings, ends):
     # Sample: The model calls read_file, then finish. Run read_file. Pass finish to its own function. Return its result.
-    names = {t["function"]["name"] for t in tools}
+    names, used = {t["function"]["name"] for t in tools}, []
     with open(OUT / "transcript.jsonl", "a", encoding="utf-8") as log:
         for turn in range(settings["max_turns"]):
             # Sample: The agent used 30 of 40 turns. Tell it to end the work.
             if turn and settings["max_turns"] - turn == 10:
-                messages.append({"role": "user", "content": "You have 10 turns left. Use the last step soon."})
+                messages.append({"role": "user", "content": "You have 10 turns left. Stop the analysis. "
+                                 + ("Call submit_test, then accept_test." if "submit_test" in ends else "Call finish.")})
             answer = ask(messages, tools, settings)
             messages.append(answer)
             calls = answer.get("tool_calls") or []
@@ -150,6 +152,7 @@ def talk(messages, tools, settings, ends):
                 messages.append({"role": "user", "content": "Use a tool. If the work is complete, use the last step."})
             for call in calls:
                 name = call["function"]["name"]
+                used.append(name)
                 try:
                     args = json.loads(call["function"]["arguments"] or "{}")
                     if name not in names or not isinstance(args, dict):
@@ -164,7 +167,7 @@ def talk(messages, tools, settings, ends):
                 if not isinstance(result, str):
                     return result
                 messages.append({"role": "tool", "tool_call_id": call["id"], "content": result})
-    raise StopError("The agent used all its turns")
+    raise StopError("The agent used all its turns: " + ", ".join(f"{n} {used.count(n)}" for n in dict.fromkeys(used)))
 
 
 def save(*findings):
@@ -195,15 +198,28 @@ def triage(ticket, known, settings):
             raise StopError("The tests of the repository fail without a change:\n" + old[-1500:])
         if proof.get("code") != code:
             proof["code"] = code
-            return ("The test fails:\n" + log[-4000:] + "\nIf this failure shows the defect of the ticket, send the "
-                    "same call again. If the test has an error of its own, send a corrected test.")
-        (OUT / "repro.log").write_text(log, encoding="utf-8")
+            proof["log"], proof["title"], proof["statement"] = log, title, statement
+            return ("The test fails:\n" + log[-4000:] + "\nIf this failure shows the defect of the ticket, call "
+                    "accept_test now. If the test has an error of its own, send a corrected test.")
+        return accept_test()
+
+    def accept_test():
+        # Sample: The last test of submit_test failed. Submit it as the DEFECT. No test was sent. Return an error text.
+        if "code" not in proof:
+            return "Error: call submit_test first"
+        code, title, statement = proof["code"], proof["title"], proof["statement"]
+        (OUT / "repro.log").write_text(proof["log"], encoding="utf-8")
         return {"kind": "DEFECT", "title": title[:200], "statement": statement[:2000],
                 "data": {"test_file": name, "test_code": code},
                 "data_schema": "delivery.defect/v1", "evidence": [{"file": "repro.log"}],
                 "links": [{"relation": "ABOUT", "ref": "git:" + ticket["commit"]}]}
 
     def no_defect(reason):
+        # Sample: The agent has a test that fails and says "no defect". Ask one time to accept the test or to say it again.
+        if "code" in proof and not proof.get("asked"):
+            proof["asked"] = True
+            return ("Error: your last test fails. If it shows the defect, call accept_test. "
+                    "If the behaviour is correct, call no_defect again.")
         return {"kind": "QUESTION", "title": "The defect was not reproduced", "statement": reason[:2000]}
 
     proof, earlier = {}, ""
@@ -216,7 +232,7 @@ def triage(ticket, known, settings):
          "Test only what the ticket and the text of the program say. Calculate each expected value again before you send it. "
          f"Its path is {name}. All tests run with: {settings['test_command']}"},
         {"role": "user", "content": "Ticket:\n" + json.dumps({k: ticket[k] for k in ("id", "title", "text")}) + earlier},
-    ], TRIAGE, settings, {"submit_test": submit_test, "no_defect": no_defect}))
+    ], TRIAGE, settings, {"accept_test": accept_test, "submit_test": submit_test, "no_defect": no_defect}))
 
 
 def fix(ticket, known, settings):
