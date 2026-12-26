@@ -49,7 +49,7 @@ json.dump({{"findings": [{{"kind": "RISK", "title": "t", "statement": "s", "data
 """
         c = build()
         host = f"{server}:8000"
-        c.runtime = DockerRuntime(c.runtime.namespace, proxy_image=IMAGE, private_hosts=(host,) if private else ())
+        c.runtime = DockerRuntime(c.runtime.namespace, container_runtime=c.runtime.container_runtime, proxy_image=IMAGE, private_hosts=(host,) if private else ())
         (tmp_path / "in").mkdir()
         row = c.request(tenant="oil", kind="work", goal="Read", source=tmp_path / "in", actor=Actor("a"),
                         spec=BoxSpec(image=IMAGE, command=("python", "-c", code), allow_hosts=(host,)))

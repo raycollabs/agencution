@@ -24,6 +24,7 @@ from agencution.stores import FilesystemStore, PostgresStore, SqliteStore
 
 NOW = "2026-12-24T10:00:00Z"
 IMAGE = "postgres:17-alpine"
+RUNTIME = os.environ.get("AGENCUTION_TEST_RUNTIME")
 
 
 def docker(*args, timeout=120):
@@ -184,7 +185,8 @@ def make(request, tmp_path):
 
 @pytest.fixture
 def build(make, tmp_path):
-    runtime = DockerRuntime("test-" + secrets.token_hex(4))
+    # Sample: Set AGENCUTION_TEST_RUNTIME to runsc. The boxes of the tests then run in gVisor.
+    runtime = DockerRuntime("test-" + secrets.token_hex(4), container_runtime=RUNTIME)
 
     def new(store=None, **changes):
         # Sample: Build a controller that runs kind work without a person and accepts METRIC findings.

@@ -26,6 +26,9 @@ from agencution.stores import Insert, SqlStore, StoreConflictError, utc_now
 from agencution.stores.base import Operation
 
 MANIFEST = "manifest.json"
+MANIFEST_BYTES = 2_000_000
+MAX_RECORDS = 5_000
+MAX_TEXT = 1_000
 SECRETS = (
     re.compile(rb"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
     re.compile(rb"\bA(?:KIA|SIA)[0-9A-Z]{16}\b"),
@@ -37,10 +40,10 @@ SECRETS = (
     re.compile(rb"\b[rs]k_live_[A-Za-z0-9]{16,}"),
     re.compile(rb"\bAIza[A-Za-z0-9_-]{35}"),
     re.compile(rb"\bxox[abeprs]-[A-Za-z0-9-]{20,}"),
-    re.compile(rb"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}"),
+    re.compile(rb"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{16,}"),
     re.compile(rb"(?i)\bbearer\s{1,4}[A-Za-z0-9._~+/-]{20,}"),
     re.compile(rb"://[^\s/:@]{1,200}:[^\s/@]{8,200}@"),
-    re.compile(rb"(?i)\b(?:password|passwd|api[_-]?key|secret)\b[\"']?\s*[:=]\s*[\"']?[^\s\"']{8,}"),
+    re.compile(rb"(?i)\b(?:password|passwd|api[_-]?key|secret)\b[\"']?\s*[:=]\s*(?:[\"'][^\s\"']{8,}|(?![\w.]{1,200}[(\[])[^\s\"']{8,})"),
 )
 NEEDS_EVIDENCE = frozenset({"FACT", "DEFECT", "METRIC"})
 FIELDS = {
@@ -79,6 +82,12 @@ def _number(text: str) -> float:
     return value
 
 
+def _text(value: Any, name: str) -> None:
+    # Sample: Read reference "commit C-2". Pass. Read {"a": 1} or a text of 9000 characters. Raise ManifestError.
+    good = value is None or (isinstance(value, str) and len(value) <= MAX_TEXT and "\0" not in value)
+    _need(good, f"{name} must be a text of at most {MAX_TEXT} characters")
+
+
 def _items(value: Any, name: str) -> list[Any]:
     _need(isinstance(value, list) and len(value) <= 10_000, f"{name} must be a list")
     return list(value)
@@ -90,6 +99,7 @@ def build(execution: Execution, folder: Path, submission_index: int = 1) -> tupl
     # Sample: Read /out of box E-1 with one DEFECT and test.log. Return S, A, F, V and an outbox row.
     files = folder_files(folder)
     _need(MANIFEST in files, "The box has no manifest.json")
+    _need((folder / MANIFEST).stat().st_size <= MANIFEST_BYTES, "manifest.json is too large")
     for name in files:
         raw = (folder / name).read_bytes()
         _need(not any(p.search(raw) for p in SECRETS), f"A secret is in {name}")
@@ -116,6 +126,9 @@ def build(execution: Execution, folder: Path, submission_index: int = 1) -> tupl
             media_type=mimetypes.guess_type(name)[0] or "application/octet-stream",
             size_bytes=(folder / name).stat().st_size,
         )))
+    _need(len(findings) + sum(
+        len(_items(item.get(name, []), name)) for item in findings for name in ("evidence", "links")
+    ) <= MAX_RECORDS, f"The manifest has more than {MAX_RECORDS} records")
     keys = [item.get("key") or str(index) for index, item in enumerate(findings, 1)]
     _need(len(set(keys)) == len(keys), "Two findings have the same key")
     ids = {key: f"F-{root}-{index}" for index, key in enumerate(keys, 1)}
@@ -146,6 +159,8 @@ def build(execution: Execution, folder: Path, submission_index: int = 1) -> tupl
         for number, source in enumerate(evidence, 1):
             cited = source.get("file")
             _need(cited is None or cited in artifact_ids, f"Finding {key} cites an absent file")
+            _text(source.get("reference"), "A reference")
+            _need(isinstance(source.get("locator", {}), dict), "A locator must be an object")
             late.append(Insert(Evidence(
                 **common, id=f"V-{ids[key][2:]}-{number}", finding_id=ids[key],
                 artifact_id=artifact_ids[cited] if cited else None,
@@ -154,6 +169,8 @@ def build(execution: Execution, folder: Path, submission_index: int = 1) -> tupl
         for number, link in enumerate(links, 1):
             target = link.get("finding")
             _need(link.get("relation") in RELATIONS, f"Finding {key} has a wrong relation")
+            _text(link.get("ref"), "A ref")
+            _text(target, "A finding link")
             late.append(Insert(FindingLink(
                 **common, id=f"L-{ids[key][2:]}-{number}", finding_id=ids[key],
                 relation=link["relation"],
@@ -170,6 +187,11 @@ def build(execution: Execution, folder: Path, submission_index: int = 1) -> tupl
     )
     if document.get("continuation") is not None:
         plan = _shape(document["continuation"], "continuation")
+        _text(plan.get("next_action"), "next_action")
+        revision = plan.get("plan_revision", 1)
+        _need(type(revision) is int and 0 < revision < 2**31, "plan_revision must be a number from 1")
+        for name in ("done", "remaining", "open_questions", "blockers"):
+            _need(all(isinstance(entry, str) for entry in _items(plan.get(name, []), name)), f"{name} must have texts")
         body: dict[str, Any] = {
             "workflow_id": execution.workflow_id, "input_digest": execution.input_digest,
             "plan_revision": plan.get("plan_revision", 1), "next_action": plan.get("next_action"),

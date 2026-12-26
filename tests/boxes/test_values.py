@@ -18,7 +18,8 @@ KEYS = {
     "webhook": "wh" + "sec_" + "k" * 32,
     "github": "github" + "_pat_" + "h" * 40, "gitlab": "glpat" + "-" + "j" * 20,
 }
-GOOD = ["https://example.com/a:b@c", "The bearer of this letter", "postgres://db/pay", "eyJ is a prefix", "Asia"]
+GOOD = ["https://example.com/a:b@c", "The bearer of this letter", "postgres://db/pay", "eyJ is a prefix", "Asia",
+        "password=form.get('password')", "api_key = settings.keys[0]", "secret: os.environ['APP_SECRET']"]
 
 
 def read(tmp_path, text):

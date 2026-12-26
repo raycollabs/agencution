@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import io
+import shutil
 import subprocess
 import tarfile
 import threading
@@ -15,6 +16,10 @@ from agencution.boxes.spec import BoxSpec
 
 LABEL = "io.agencution.box"
 LOG_LIMIT = 1_000_000
+MAX_DEPTH = 50
+RESERVED = frozenset({
+    "CON", "PRN", "AUX", "NUL", *(name + str(n) for name in ("COM", "LPT") for n in range(1, 10)),
+})
 
 
 class RuntimeUnavailableError(RuntimeError):
@@ -69,9 +74,9 @@ class DockerRuntime:
         name = self.name(tenant, execution_id)
         if "," in str(source):
             raise ValueError("The input path cannot contain a comma")
-        network, env = "none", {**spec.env, **(env or {})}
+        network, place, env = "none", "", {**spec.env, **(env or {})}
         if spec.allow_hosts or host:
-            network = self._proxy(name, spec.allow_hosts, host)
+            network, place = self._proxy(name, spec.allow_hosts, host)
             address = f"http://{name}-proxy:3128"
             env.update(dict.fromkeys(("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"), address))
         args = [
@@ -87,6 +92,8 @@ class DockerRuntime:
             "--mount", f"type=bind,source={source},target=/in,readonly",
             "--workdir", "/tmp", "--entrypoint", "sleep",  # noqa: S108
         ]
+        if place:
+            args += ["--add-host", f"{name}-proxy:{place}"]
         if self.container_runtime:
             args += ["--runtime", self.container_runtime]
         for key, value in sorted(env.items()):
@@ -97,8 +104,9 @@ class DockerRuntime:
             raise RuntimeUnavailableError("docker run failed: " + text)
         return name
 
-    def _proxy(self, name: str, hosts: tuple[str, ...], gateway: str | None = None) -> str:
+    def _proxy(self, name: str, hosts: tuple[str, ...], gateway: str | None = None) -> tuple[str, str]:
         # Sample: Permit lake.example:443. Make an internal network with one proxy. Check that example.com is refused.
+        # Sample: gVisor has no Docker name lookup. Return the network and the address 172.20.0.2 of the proxy.
         if self.proxy_image is None:
             raise ValueError("This runtime has no egress proxy image")
         network, proxy = name + "-net", name + "-proxy"
@@ -120,7 +128,11 @@ class DockerRuntime:
             if done.returncode:
                 text = done.stderr.decode(errors="replace").strip()[-300:]
                 raise RuntimeUnavailableError("The egress proxy failed: " + text)
-        return network
+        place = self._call("inspect", "-f", '{{(index .NetworkSettings.Networks "' + network + '").IPAddress}}', proxy)
+        address = place.stdout.decode().strip()
+        if place.returncode or not address:
+            raise RuntimeUnavailableError("The egress proxy has no address")
+        return network, address
 
     def run(
         self, name: str, spec: BoxSpec, stop: threading.Event | None = None,
@@ -186,6 +198,8 @@ class DockerRuntime:
                 raise OutputRefusedError("The output is too large")
             if process.wait(timeout=30):
                 raise BoxGoneError(name)
+        except subprocess.TimeoutExpired:
+            raise BoxGoneError(name) from None
         finally:
             timer.cancel()
             process.kill()
@@ -227,12 +241,13 @@ def unpack(data: bytes, target: Path, limit: int, max_files: int = 10_000) -> No
         _unpack(data, target, limit, max_files)
     except OutputRefusedError:
         raise
-    except (OSError, tarfile.TarError, ValueError) as error:
+    except (OSError, tarfile.TarError, ValueError, RecursionError, OverflowError) as error:
         raise OutputRefusedError("The output cannot be stored: " + type(error).__name__) from None
 
 
 def _unpack(data: bytes, target: Path, limit: int, max_files: int) -> None:
-    # Sample: Unpack a/b.json. The names ../x, /x and C:x raise OutputRefusedError.
+    # Sample: Unpack a/b.json. The names ../x, /x, C:x and NUL raise OutputRefusedError.
+    # Sample: A sparse file or a file of -5 bytes hides its real size. Raise OutputRefusedError.
     target.mkdir(parents=True)
     total = count = 0
     with tarfile.open(fileobj=io.BytesIO(data), mode="r:") as archive:
@@ -240,9 +255,12 @@ def _unpack(data: bytes, target: Path, limit: int, max_files: int) -> None:
             parts = PurePosixPath(member.name).parts
             if member.isdir():
                 continue
+            if member.size < 0 or member.issparse() or len(parts) > MAX_DEPTH:
+                raise OutputRefusedError("The output has a sparse file or a path that is too deep")
             count, total = count + 1, total + member.size
             if (
                 not member.isfile() or not parts or member.name.startswith("/")
+                or any(p.split(".")[0].strip().upper() in RESERVED for p in parts)
                 or any(p == ".." or set(p) & set('\\:*?"<>|') or p != p.rstrip(". ") for p in parts)
             ):
                 raise OutputRefusedError("The output has an unsafe path or file type")
@@ -253,4 +271,4 @@ def _unpack(data: bytes, target: Path, limit: int, max_files: int) -> None:
             source = archive.extractfile(member)
             assert source  # noqa: S101
             with path.open("xb") as handle:
-                handle.write(source.read())
+                shutil.copyfileobj(source, handle)

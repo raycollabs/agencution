@@ -191,6 +191,20 @@ class Controller:
         finally:
             shutil.rmtree(part, ignore_errors=True)
 
+    def held(self, tenant: str, request_key: str) -> Execution | None:
+        # Sample: Key K-1 has a box that ended. Return it. A box that waits without its input gives None.
+        row: Execution | None = self.store.one(
+            "execution", tenant, id="E-" + canonical_digest([tenant, request_key])[:20])
+        if row and row.state in WAITING and not (self._folder(tenant, row.id) / "spec.json").is_file():
+            return None
+        return row
+
+    def note(self, tenant: str, execution_id: str, event_type: str, actor: Actor, text: str) -> None:
+        # Sample: Priya asks for a new round of GH-7. Add one AGAIN event with her name and reason.
+        if not actor.person or "operator" not in actor.roles or not text.strip():
+            raise ActionDeniedError("A person with the operator role must give a reason")
+        self.store.write(self._event(tenant, execution_id, event_type, None, actor.id, note=text[:1000]))
+
     def _same(
         self, tenant: str, execution_id: str, spec: BoxSpec, source: Path
     ) -> Execution | None:
@@ -362,9 +376,13 @@ class Controller:
         # Sample: Two controllers claim E-1. One gets it. The other one gets None.
         for owner in [tenant] if tenant else self.store.tenants():
             only: dict[str, Any] = {"id": execution_id} if execution_id else {}
-            for row in self.store.rows("execution", owner, state="APPROVED", limit=50, **only):
-                if not (self._folder(owner, row.id) / "spec.json").is_file():
-                    continue
+            rows = self.store.rows("execution", owner, state="APPROVED", limit=50, **only)
+            ready = [row for row in rows if (self._folder(owner, row.id) / "spec.json").is_file()]
+            if not ready and len(rows) == 50:
+                # Sample: Another host holds the input of the 50 oldest boxes. Find box 51 with its input here.
+                rows = self.store.rows("execution", owner, state="APPROVED", limit=ROWS)
+                ready = [row for row in rows if (self._folder(owner, row.id) / "spec.json").is_file()]
+            for row in ready:
                 changes = {
                     "owner": self.name, "generation": row.generation + 1,
                     "lease_until": _later(self.lease_seconds), "started_at": utc_now(),
@@ -373,8 +391,11 @@ class Controller:
                 try:
                     self.store.write(*self._move(row, "RUNNING", self.name, **changes))
                     return self.get(owner, row.id)
-                except StoreConflictError:
+                except BaseException as error:
+                    # Sample: The store does not answer after the write. Forget E-1. The next recovery ends it.
                     self.mine.discard((owner, row.id))
+                    if not isinstance(error, StoreConflictError):
+                        raise
         return None
 
     def _beat(
@@ -410,6 +431,11 @@ class Controller:
                     self._clean(row)
             return state
         except (StoreUnavailableError, RuntimeUnavailableError):
+            return "WAITING"
+        except Exception as error:
+            # Sample: The collection of E-1 has an unknown fault. Mark E-1 FAILED. E-2 continues.
+            with suppress(StoreConflictError, StoreUnavailableError, RuntimeUnavailableError):
+                return self._fail(row, "CONTROLLER_ERROR", type(error).__name__)
             return "WAITING"
         finally:
             self.mine.discard((row.tenant, row.id))
@@ -497,9 +523,11 @@ class Controller:
 
     def _auto_accept(self, row: Execution, submission_id: str) -> None:
         # Sample: Policy accepts METRIC findings. Check one review by policy/v1. A FACT stays PROPOSED.
+        # Sample: A box submits 1200 METRIC findings. Check 1200 reviews.
         for kind in sorted(self.policy.auto_accept_kinds):
             for item in self.store.rows(
-                "finding", row.tenant, submission_id=submission_id, kind=kind, status="PROPOSED"
+                "finding", row.tenant, submission_id=submission_id, kind=kind, status="PROPOSED",
+                limit=100_000,
             ):
                 self.store.review(Review(
                     tenant=row.tenant, id="R-" + item.id[2:], finding_id=item.id,
@@ -530,6 +558,11 @@ class Controller:
                     result[row.id] = self._recover(row)
                 except StoreConflictError:
                     result[row.id] = self.get(tenant, row.id).state
+                except RuntimeUnavailableError:
+                    raise
+                except Exception as error:
+                    # Sample: E-1 has a record that the store cannot keep. Leave E-1. Continue with E-2.
+                    result[row.id] = "WAITING: " + type(error).__name__
         if full:
             return result
         for name in names:
