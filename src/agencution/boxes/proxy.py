@@ -54,8 +54,11 @@ class Handler(socketserver.StreamRequestHandler):
             if target not in ALLOW:
                 raise PermissionError("host")
             peer = dial(target)
-        except (OSError, ValueError):
-            self.wfile.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+        except (OSError, ValueError) as error:
+            # Sample: lake.example is permitted and does not answer. Send 502. The box can try again.
+            refused = isinstance(error, (PermissionError, ValueError))
+            code = b"403 Forbidden" if refused else b"502 Bad Gateway"
+            self.wfile.write(b"HTTP/1.1 " + code + b"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
             return
         with peer:
             if first:

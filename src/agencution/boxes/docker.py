@@ -217,7 +217,8 @@ class DockerRuntime:
                 time.sleep(0.1)
                 done = self._call("rm", "-f", "-v", item)
             if done.returncode and b"no such container" not in done.stderr.lower():
-                raise RuntimeUnavailableError("docker rm failed")
+                text = done.stderr.decode(errors="replace").strip()[-300:]
+                raise RuntimeUnavailableError("docker rm failed: " + text)
         done = self._call("network", "rm", name + "-net")
         if done.returncode and b"not found" not in done.stderr.lower():
             raise RuntimeUnavailableError("docker network rm failed")

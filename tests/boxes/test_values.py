@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import json
+import socket
+import threading
 from pathlib import Path
 
 import pytest
 
-from agencution.boxes import BoxSpec
+from agencution.boxes import BoxSpec, proxy
 from agencution.boxes.controller import move
 from agencution.boxes.submit import SECRETS, ManifestError, build
 from agencution.records import Execution
@@ -27,6 +29,25 @@ def read(tmp_path, text):
     (tmp_path / "manifest.json").write_text(text)
     return build(Execution(tenant="oil", id="E-1", workflow_id="W-1", kind="k", goal="g",
                            spec_digest="a", input_digest="b", created_at="x"), tmp_path)
+
+
+class TestProxy:
+    def test_host_does_not_answer(self, monkeypatch):
+        # Sample: A permitted host refuses the connection. Check 502. A host that is not listed gives 403.
+        with socket.create_server(("127.0.0.1", 0)) as closed:
+            target = f"127.0.0.1:{closed.getsockname()[1]}"
+        for name in ("ALLOW", "PRIVATE"):
+            monkeypatch.setattr(proxy, name, {target})
+        server = proxy.Server(("127.0.0.1", 0), proxy.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        found = []
+        for place in (target, "example.com:443"):
+            with socket.create_connection(server.server_address, timeout=20) as line:
+                line.sendall(f"CONNECT {place} HTTP/1.1\r\n\r\n".encode())
+                found.append(line.recv(100).split()[1])
+        server.shutdown()
+        server.server_close()
+        assert found == [b"502", b"403"]
 
 
 class TestValues:

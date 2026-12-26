@@ -14,7 +14,7 @@ Each test function has a sample walkthrough comment in its source.
 | `tests/boxes/test_delete.py` | TestDelete, TestSameFileAtOnce, TestRewrittenFiles | Deleted texts and files, kept digests, and a stop during the deletion |
 | `tests/boxes/test_many.py` | TestMany | 200 requests at the same time and a limit of 8 boxes |
 | `tests/boxes/test_faults.py` | TestHostileArchive, TestHostileManifest, TestSecretTime, TestController | Hostile archives, slow patterns, large manifests, and one bad box that does not stop the others |
-| `tests/boxes/test_values.py` | TestValues | Limits, secret forms and manifest numbers |
+| `tests/boxes/test_values.py` | TestProxy, TestValues | A host that does not answer, limits, secret forms and manifest numbers |
 | `tests/boxes/test_egress.py` | TestEgress | Only listed hosts |
 | `tests/boxes/test_soak.py` | TestSoak | Two runs of 50 boxes, each with 3 killed controllers |
 | `tests/dashboard/test_dashboard.py` | TestDashboard | Roles, audit, restricted findings, sign-out and web attacks |
