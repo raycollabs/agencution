@@ -27,6 +27,7 @@ from agencution.records import DELETED, Execution, Finding, Review
 from agencution.stores import StoreConflictError, utc_now
 
 TEST_SCHEMA = "delivery.test/v1"
+WRONG_SCHEMA = "delivery.wrong_test/v1"
 TICKET = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]|\.(?!\.|lock$|$)){0,99}")
 NOT_STARTED = ("START_FAILED", "BOX_STOPPED", "EXIT_75")
 WAITS = {"EXIT_75": "The model server or its 24-hour budget is not available"}
@@ -240,25 +241,28 @@ class DeliveryFlow:
             return Stage("DELETED", reason="A person deleted a box of this ticket")
         ticket, kept = self._ticket(first, ticket_id)
         base = first.code_version if first else self.repository.head()
-        parent = self._box(ticket, "delivery.triage", "triage", base, self.triage, None, [], kept)
-        if isinstance(parent, Stage):
-            return parent
-        if parent.state != "DESTROYED":
-            return Stage("FAILED", reason=f"triage {parent.state} {parent.reason_code} {self._why(parent)}".strip())
-        known = self._findings(parent)
-        if not any(f.kind == "DEFECT" for f in known):
-            return Stage("NOT_REPRODUCED", reason=known[0].statement[:300] if known else None)
+        begin = self._triage(ticket, "triage", base, None, [], kept)
+        if isinstance(begin, Stage):
+            return begin
+        parent, known, proof = begin
         defects = [f for f in known if f.kind == "DEFECT"]
-        try:
-            proof = self._proof(known, base)
-        except ValueError as error:
-            return Stage("FAILED", reason=str(error))
+        renewed = False
         for number in range(1, self.max_fixes + 1):
             fix = self._box(ticket, "delivery.fix", f"fix:{number}", base, self.fix, parent, known)
             if isinstance(fix, Stage):
                 return fix
             parent = fix
             if fix.state != "DESTROYED":
+                continue
+            # Sample: Fix 1 says that the triage test expects 10 and the ticket says 1. Triage 2 writes a new test. Permit this one time.
+            if any(f.data_schema == WRONG_SCHEMA for f in self._findings(fix)):
+                known += self._findings(fix)
+                if not renewed:
+                    begin, renewed = self._triage(ticket, "triage:2", base, fix, known, None), True
+                    if isinstance(begin, Stage):
+                        return begin
+                    parent, known, proof = begin
+                    defects = [f for f in known if f.kind == "DEFECT"]
                 continue
             with tempfile.TemporaryDirectory(prefix="delivery-", dir=self.controller.staging) as name:
                 change = Path(name) / "change"
@@ -287,6 +291,23 @@ class DeliveryFlow:
                 return self._deliver(ticket, commit, box, result, low_risk, defects)
             known += [*self._findings(fix), *self._findings(box)]
         return Stage("FIX_LIMIT", reason=f"{self.max_fixes} fixes did not pass")
+
+    def _triage(
+        self, ticket: Ticket, key: str, base: str, parent: Execution | None, known: list[Finding], kept: str | None,
+    ) -> Stage | tuple[Execution, list[Finding], dict[str, bytes]]:
+        # Sample: The triage box finds the defect. Return the box, its finding and its test file.
+        box = self._box(ticket, "delivery.triage", key, base, self.triage, parent, known, kept)
+        if isinstance(box, Stage):
+            return box
+        if box.state != "DESTROYED":
+            return Stage("FAILED", reason=f"triage {box.state} {box.reason_code} {self._why(box)}".strip())
+        found = self._findings(box)
+        if not any(f.kind == "DEFECT" for f in found):
+            return Stage("NOT_REPRODUCED", reason=found[0].statement[:300] if found else None)
+        try:
+            return box, found, self._proof(found, base)
+        except ValueError as error:
+            return Stage("FAILED", reason=str(error))
 
     def _why(self, row: Execution) -> str:
         # Sample: Triage ended because an old test fails. Return the end of its log.

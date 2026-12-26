@@ -59,6 +59,7 @@ The controller checks this file and adds the records in one transaction. The box
 - [Box safety and its limits](docs/sandbox.md)
 - [Turn and tool contracts](docs/design.md)
 - [Tests](docs/testing/boxes.md)
+- [Benchmark](docs/benchmark.md)
 - [Security](SECURITY.md)
 
 ## License

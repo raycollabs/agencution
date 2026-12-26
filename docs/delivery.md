@@ -3,7 +3,7 @@
 `agencution serve` reads the open GitHub issues with one label. For each issue it runs these steps:
 
 1. A triage box writes one new test that fails because of the defect.
-2. A fix box corrects the code. It can use up to 3 boxes.
+2. A fix box corrects the code. It can use up to 3 boxes. If the new test has a wrong check, a second triage box replaces the test one time.
 3. A test box runs all tests on the exact commit. It has no model and no network.
 4. Agencution opens a pull request. The check `agencution` shows the result of the tests.
 5. A person reads the change and merges the pull request when the check is green.

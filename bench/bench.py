@@ -104,7 +104,7 @@ def quix(source, work, name):
     shutil.copytree(repo, probe)
     (probe / "json_testcases").mkdir()
     shutil.copy(source / f"json_testcases/{name}.json", probe / "json_testcases")
-    code, text = box("python:3.13.7-slim-bookworm", probe, "python", "-c", PROBE, name)
+    code, text = box("python:3.13.7-slim-bookworm", probe, "python", "-c", PROBE, name, seconds=400)
     cases = json.loads(text.splitlines()[-1])
     bad = next((c for c in cases if not c[0]), None)
     if code or bad is None:
@@ -177,12 +177,13 @@ def solve(app, name, make, work, limits):
         flow_specs = specs({"github": "local/local", **limits, **data})
         repository = seed(repo, work / name / "bare.git")
         flow = DeliveryFlow(app.controller, repository, Tickets(ticket), Pulls(), app.tenant,
-                            flow_specs["triage"], flow_specs["fix"], flow_specs["test"])
+                            flow_specs["triage"], flow_specs["fix"], flow_specs["test"],
+                            scope=work.name)
         stage = flow.advance(ticket.id)
         while stage.state == "WAITING" and time.monotonic() - begin < 1500:
             time.sleep(5)
             stage = flow.advance(ticket.id)
-        boxes = app.controller.store.rows("execution", app.tenant, workflow_id="delivery:" + ticket.id)
+        boxes = app.controller.store.rows("execution", app.tenant, workflow_id=flow.workflow(ticket.id))
         row |= {"state": stage.state, "reason": stage.reason, "boxes": len(boxes),
                 "usd": sum(b.cost_usd_micros for b in boxes) / 1e6}
         if stage.state == "WAITING_REVIEW":

@@ -47,6 +47,7 @@ class Runtime:
     def __init__(self):
         self.boxes, self.ran, self.known, self.off = {}, [], [], False
         self.change, self.exit, self.before = {"refund.py": FIXED}, {}, lambda role: None
+        self.wrong = 0
 
     def name(self, tenant, item):
         return "b-" + item
@@ -78,6 +79,9 @@ class Runtime:
             (target / "repro.log").write_text("1 failed")
             found = {"kind": "DEFECT", "title": "Refund posts twice", "statement": "No check", "evidence": [{"file": "repro.log"}],
                      "data": {"test_file": "tests/test_gh_7.py", "test_code": PROOF}, "data_schema": "delivery.defect/v1"}
+        elif role == "fix" and self.wrong:
+            self.wrong -= 1
+            found = {"kind": "QUESTION", "title": "Wrong check", "statement": "It expects 10", "data_schema": "delivery.wrong_test/v1"}
         elif role == "fix":
             for name, text in self.change.items():
                 (target / "change" / name).parent.mkdir(parents=True, exist_ok=True)
@@ -414,6 +418,14 @@ class TestChange:
         assert flow.advance("GH-7").state == "WAITING_REVIEW"
         warning = flow.pulls.body.split("Commit ")[0]
         assert "tests/test_old.py" in warning and "test_gh_7" not in warning
+
+    @pytest.mark.parametrize("times, state, ran", [
+        (1, "WAITING_REVIEW", ["triage", "fix", "triage", "fix", "test"]), (3, "FIX_LIMIT", ["triage", "fix", "triage", "fix", "fix"])])
+    def test_wrong_triage_test(self, flow, times, state, ran):
+        # Sample: Fix 1 says that the triage test is wrong. Check one new triage box with the reason. Fix 2 says it again. Check no third triage box.
+        flow.controller.runtime.wrong = times
+        assert [flow.advance("GH-7").state for _ in range(2)] == [state] * 2 and flow.controller.runtime.ran == ran
+        assert [f["title"] for f in flow.controller.runtime.known[2]] == ["Refund posts twice", "Wrong check"]
 
     def test_large_change(self, flow):
         # Sample: The limit is 20 lines. The fix has 30 lines. Check FIX_LIMIT.

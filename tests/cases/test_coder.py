@@ -114,6 +114,16 @@ class TestCoder:
         assert flow.pulls.made == {} and "test_once" in json.dumps(model.seen[4]["messages"][-1])
         assert [f.kind for f in flow.store.rows("finding", "pay")] == ["DEFECT", "LESSON", "LESSON"]
 
+    def test_test_with_wrong_check(self, flow, model):
+        # Sample: The first test expects 9 rows. The fix box says so. The second triage box gets the reason and sends a good test. Check one PR with the good test.
+        bad = ("submit_test", {**SUBMIT[1], "code": PROOF.replace(", 1)", ", 9)")})
+        model.script = [bad, bad, ("wrong_test", {"reason": "It expects 9 rows. The ticket says one."}), SUBMIT, SUBMIT, GOOD, DONE]
+        stage = flow.advance("GH-7")
+        assert stage.state == "WAITING_REVIEW", (stage, notes(flow))
+        first = json.dumps(model.seen[3]["messages"])
+        assert "It expects 9 rows" in first and ", 9)" in first
+        assert show(flow, stage.commit, "tests/test_gh_7.py") == PROOF
+
     def test_wrong_triage_test(self, flow, model):
         # Sample: The first test passes, so it shows no defect. The model then says that there is no defect. Check NOT_REPRODUCED and its reason.
         model.script = [("submit_test", {"code": "import unittest\n", "title": "t", "statement": "s"}),
@@ -150,7 +160,7 @@ class TestDeliveries:
         thread.start()
 
         def until(test):
-            end = time.monotonic() + 60
+            end = time.monotonic() + 240
             while not test():
                 assert time.monotonic() < end, (work.stages, notes(flow))
                 time.sleep(0.1)

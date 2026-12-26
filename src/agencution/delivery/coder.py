@@ -43,6 +43,8 @@ FIX = [*READ,
     tool("write_file", "Create or replace a file.", path="Path", text="Complete new text"),
     tool("replace_text", "Replace one exact text that occurs one time in a file.",
          path="Path", old="Exact present text", new="New text"),
+    tool("wrong_test", "Use this only if the new test expects a value that the ticket or the rules of the program do not permit. "
+         "A new test then replaces it.", reason="Name of the wrong check, its value, and the correct value with the reason"),
     tool("finish", "Say that the correction is complete. All tests then run.", summary="What you changed and why")]
 
 
@@ -201,11 +203,16 @@ def triage(ticket, known, settings):
     def no_defect(reason):
         return {"kind": "QUESTION", "title": "The defect was not reproduced", "statement": reason[:2000]}
 
-    proof = {}
+    proof, earlier = {}, ""
+    if known:
+        # Sample: The first test expects 10 and the ticket says 1. Give the old test and this reason to the model.
+        facts = [{**{k: f[k] for k in ("title", "statement")}, "test": f["data"].get("test_code")} for f in known]
+        earlier = "\n\nAn earlier test had a wrong check. Write a correct one. Results of earlier boxes:\n" + json.dumps(facts)[:20000]
     save(talk([
         {"role": "system", "content": RULES + " Your job is to reproduce the defect with one new test file. "
+         "Test only what the ticket and the text of the program say. Calculate each expected value again before you send it. "
          f"Its path is {name}. All tests run with: {settings['test_command']}"},
-        {"role": "user", "content": "Ticket:\n" + json.dumps({k: ticket[k] for k in ("id", "title", "text")})},
+        {"role": "user", "content": "Ticket:\n" + json.dumps({k: ticket[k] for k in ("id", "title", "text")}) + earlier},
     ], TRIAGE, settings, {"submit_test": submit_test, "no_defect": no_defect}))
 
 
@@ -231,17 +238,20 @@ def fix(ticket, known, settings):
 
     facts = [{k: f[k] for k in ("kind", "title", "statement")} for f in known]
     try:
-        summary = talk([
+        result = talk([
             {"role": "system", "content": RULES + " Your job is to correct the defect. A test that shows it is in the "
              "repository. Do not change that test. Do not make another test weaker. "
              f"All tests run with: {settings['test_command']}"},
             {"role": "user", "content": "Ticket:\n" + json.dumps({k: ticket[k] for k in ("id", "title", "text")})
              + "\n\nResults of earlier boxes:\n" + json.dumps(facts)[:20000]
              + "\n\nTest files: " + ", ".join(item["test_file"] for item in held)},
-        ], FIX, settings, {"finish": finish})["summary"]
+        ], FIX, settings, {"finish": finish, "wrong_test": lambda reason: {"wrong": reason}})
     except StopError as error:
         return save({"kind": "LESSON", "title": "A fix attempt did not end", "statement": str(error)[:2000]})
-    old, new, lines = files(SOURCE), files(REPO), []
+    if "wrong" in result:
+        return save({"kind": "QUESTION", "title": "The new test has a wrong check", "statement": result["wrong"][:2000],
+                     "data_schema": "delivery.wrong_test/v1"})
+    summary, old, new, lines = result["summary"], files(SOURCE), files(REPO), []
     for name, path in new.items():
         data = path.read_bytes()
         before = old[name].read_bytes() if name in old else b""
