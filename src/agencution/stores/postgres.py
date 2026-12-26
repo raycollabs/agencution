@@ -6,6 +6,8 @@ from typing import Any
 from agencution.records import DELETED, apply_postgres, columns
 from agencution.stores.base import Capabilities, Hit, Operation, SqlStore, StoreUnavailableError
 
+LINE: dict[str, Any] = {"keepalives_idle": 30, "keepalives_interval": 10, "keepalives_count": 3}
+
 
 class PostgresStore(SqlStore):
     capabilities = Capabilities(multi_controller=True, row_security=True)
@@ -19,7 +21,10 @@ class PostgresStore(SqlStore):
         super().__init__()
         self.url = url
         self.errors = (psycopg.Error,)
-        self.conflicts = (psycopg.IntegrityError, psycopg.DataError)
+        self.conflicts = (
+            psycopg.IntegrityError, psycopg.DataError, psycopg.errors.DatatypeMismatch,
+            psycopg.errors.ProgramLimitExceeded,
+        )
         self.db: Any = None
         if migrate:
             try:
@@ -30,10 +35,13 @@ class PostgresStore(SqlStore):
 
     def _open(self) -> Any:
         # Sample: The server drops the connection. The next call opens a new one.
+        # Sample: Another program holds a row for 10 minutes. The call ends with an error after 30 s.
         if self.db is None or self.db.closed or self.db.broken:
             import psycopg
 
-            self.db = psycopg.connect(self.url, connect_timeout=5, autocommit=True)
+            self.db = psycopg.connect(self.url, connect_timeout=5, autocommit=True, **LINE)
+            self.db.execute("SET statement_timeout = '60s'")
+            self.db.execute("SET lock_timeout = '30s'")
         return self.db
 
     def _execute(self, sql: str, args: Sequence[Any] = ()) -> Any:

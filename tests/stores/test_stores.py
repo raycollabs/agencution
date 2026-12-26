@@ -198,6 +198,11 @@ class TestPostgres:
             store.rows("execution", "oil")
         assert len(store.rows("execution", "oil")) == 1
 
+    def test_time_limits(self, make):
+        # Sample: Read the limits of the connection. Check 60 s for one command and 30 s for a held row.
+        store = make("postgres")
+        assert [store._execute(f"SHOW {n}_timeout").fetchone()[0] for n in ("statement", "lock")] == ["1min", "30s"]
+
 
 class TestStoreCopy:
     def test_three_stores(self, make):
