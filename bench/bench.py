@@ -154,11 +154,15 @@ def swe(row, work):
     def check(repository, commit):
         repository.export(commit, hidden)
         (work / "test.patch").write_text(row["test_patch"], encoding="utf-8", newline="\n")
+        # Sample: The agent changed an old test file that the hidden tests change too. Use the old file, then add the hidden tests.
+        for name in changed:
+            if (repo / name).is_file():
+                shutil.copy(repo / name, hidden / name)
         subprocess.run([*GIT, "init", "-q", str(hidden)], check=True, capture_output=True)
         subprocess.run([*GIT, "-C", str(hidden), "apply", str(work / "test.patch")], check=True, capture_output=True)
         code, text = box("agencution-bench-sympy:local", hidden, "python", "-m", "pytest", "-q", "-rA", "-p", "no:cacheprovider",
                          *changed, seconds=600)
-        need = json.loads(row["FAIL_TO_PASS"]) + json.loads(row["PASS_TO_PASS"])
+        need = [n for key in ("FAIL_TO_PASS", "PASS_TO_PASS") for n in (row[key] if isinstance(row[key], list) else json.loads(row[key]))]
         passed = {line.split("::")[-1].strip() for line in text.splitlines() if line.startswith("PASSED ")}
         missing = [n for n in need if n not in passed]
         return len(missing), f"missing: {missing}\n{text[-1500:]}"
@@ -208,9 +212,10 @@ def main():
     parser.add_argument("--only", nargs="*", default=[])
     parser.add_argument("--workers", type=int, default=3)
     args = parser.parse_args()
+    args.work = args.work.resolve()
     args.work.mkdir(parents=True)
     app = App(args.config)
-    limits = {"triage_usd": 0.03, "fix_usd": 0.05}
+    limits = {"triage_usd": 0.03, "fix_usd": 0.05} if args.dataset == "quixbugs" else {}
     try:
         makes = list({"quixbugs": quixbugs, "swebench": swebench}[args.dataset](args.source, args.work, set(args.only)))
         with ThreadPoolExecutor(args.workers) as pool:
