@@ -12,7 +12,9 @@ import pytest
 from agencution.app import App, main
 from agencution.boxes import Actor, DockerRuntime
 from agencution.dashboard import Dashboard, User
+from agencution.dashboard.server import Session
 from agencution.delivery import ConnectorError, Deliveries, DeliveryFlow, GitHubTickets, GitRepository, Ticket
+from agencution.delivery.git import Pull
 from agencution.delivery.setup import KINDS, specs
 
 IMAGE = "python:3.13.7-slim-bookworm"
@@ -46,10 +48,7 @@ class Pulls:
         self.made = {}
 
     def find(self, branch):
-        return "https://github.example/1" if branch in self.made else None
-
-    def merged(self, branch, commit, base):
-        return None
+        return Pull("https://github.example/1") if branch in self.made else None
 
     def check(self, commit, state, text):
         self.state = state
@@ -74,7 +73,7 @@ def flow(build, gateway, tmp_path):
     c = build()
     object.__setattr__(c.policy, "auto_run_kinds", frozenset(KINDS))
     object.__setattr__(c.policy, "auto_accept_kinds", frozenset())
-    c.runtime = DockerRuntime(c.runtime.namespace, proxy_image=IMAGE)
+    c.runtime = DockerRuntime(c.runtime.namespace, container_runtime=c.runtime.container_runtime, proxy_image=IMAGE)
     c.gateway = gateway(c.store)
     made = specs(SETTINGS)
     return DeliveryFlow(c, GitRepository(bare), Tickets(), Pulls(), "pay", made["triage"], made["fix"], made["test"], max_fixes=2)
@@ -146,6 +145,7 @@ class TestDeliveries:
         work, stop, said = Deliveries(flow, flow.tickets.names, 0.2), threading.Event(), []
         board = Dashboard(flow.controller, [User("priya", "0" * 64, frozenset({"pay"}), PRIYA.roles)])
         board.stages = {"pay": work.stages}
+        person = Session(board.users[0], "c", 0)
         thread = threading.Thread(target=work.work, args=(stop, said.append))
         thread.start()
 
@@ -157,12 +157,11 @@ class TestDeliveries:
 
         try:
             until(lambda: "GH-7" in work.stages and work.stages["GH-7"].state == "WAITING_REVIEW")
-            page = board.deliveries("pay")
-            assert "href='https://github.example/1'" in page and "0.0012" in page and "GH-7" not in board.deliveries("gas")
+            page = board.deliveries(person, "pay")
+            assert "href='https://github.example/1'" in page and "0.0012" in page and "GH-7" not in board.deliveries(person, "gas")
             result = flow.store.rows("finding", "pay", data_schema="delivery.test/v1")[0]
             assert result.execution_id in page
-            from agencution.dashboard.server import Session
-            board.act(Session(board.users[0], "c", 0), "accept", {"tenant": "pay", "id": result.id, "digest": result.digest, "note": "Good"})
+            board.act(person, "accept", {"tenant": "pay", "id": result.id, "digest": result.digest, "note": "Good"})
             until(lambda: flow.tickets.closed)
             until(lambda: work.stages["GH-7"].state == "MERGED")
         finally:
@@ -226,7 +225,8 @@ class TestGitHubTickets:
                 query = {k: v[0] for k, v in parse_qs(url.query).items()}
                 if url.path.endswith("/comments"):
                     page = int(query["page"])
-                    return self.send(notes[100 * page - 100: 100 * page])
+                    size = int(query["per_page"])
+                    return self.send(notes[size * page - size: size * page])
                 if url.path.endswith("/issues"):
                     queries.append(query)
                     return self.send(list(issues.values()))

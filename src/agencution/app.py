@@ -69,6 +69,8 @@ def secret(data: dict[str, Any], name: str) -> str:
     place = str(data[name])
     if not (value := os.environ.get(place, "").strip()):
         raise ValueError(f"The environment variable {place} is absent")
+    if not value.isascii() or not value.isprintable() or " " in value:
+        raise ValueError(f"The environment variable {place} has a space, a line break or a special character")
     return value
 
 
@@ -172,6 +174,8 @@ class App:
             raise ValueError("The input folder is not permitted")
         if template not in self.specs:
             raise ValueError("The template is unknown")
+        if key and key.startswith("delivery:"):
+            raise ValueError("A key that starts with delivery: is reserved")
         row = self.controller.request(
             tenant=self.tenant, kind=template, goal=goal, spec=self.specs[template],
             source=folder, actor=Actor(actor), request_key=key,
@@ -357,7 +361,7 @@ def command(argv: list[str] | None = None) -> int:
                 delivery.join()
             raise
         if app.deliveries:
-            board.stages = {app.tenant: app.deliveries.stages}
+            board.stages, board.flows = {app.tenant: app.deliveries.stages}, {app.tenant: app.deliveries}
         worker.start()
         board.start()
         print("Dashboard: " + board.url, file=sys.stderr, flush=True)

@@ -15,6 +15,7 @@ from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from agencution.boxes import ActionDeniedError, Actor, Controller, RuntimeUnavailableError
 from agencution.boxes.controller import ENDED
+from agencution.delivery.setup import AGAIN
 from agencution.records import DELETED, Review
 from agencution.stores import StoreConflictError, StoreUnavailableError, utc_now
 
@@ -64,6 +65,7 @@ class Dashboard:
         self.controller, self.store, self.users = controller, controller.store, users
         self.sessions: dict[str, Session] = {}
         self.stages: dict[str, dict[str, Any]] = {}
+        self.flows: dict[str, Any] = {}
         self.lock = threading.Lock()
         self.server = ThreadingHTTPServer((host, port), self._handler())
         self.server.daemon_threads = True
@@ -118,18 +120,21 @@ class Dashboard:
             f"<th>Reason<th>Attempt<th>Cost USD<th>Created UTC</tr>{rows}</table>"
         )
 
-    def deliveries(self, tenant: str) -> str:
+    def deliveries(self, session: Session, tenant: str) -> str:
         # Sample: GH-7 waits for a review and used 0.03 USD. Show its state, its pull request, the cost and its test box.
-        rows = []
+        # Sample: GH-9 has the state FIX_LIMIT. Show the button Again to an operator only.
+        rows, work = [], self.flows.get(tenant)
         for name, stage in sorted(dict(self.stages.get(tenant, {})).items()):
-            boxes = self.store.rows("execution", tenant, workflow_id="delivery:" + name, newest=True)
+            boxes = self.store.rows("execution", tenant, workflow_id=work.flow.workflow(name) if work else "delivery:" + name, newest=True)
             last = next((b for b in boxes if b.kind == "delivery.test"), boxes[0] if boxes else None)
             url = stage.pull_request or ""
             pull = f"<a href='{escape(url)}' rel=noreferrer>Pull request</a>" if url.startswith("https://") else escape(url)
             link = f"<a href='/box?{escape(urlencode({'tenant': tenant, 'id': last.id}))}'>{escape(last.kind)}</a>" if last else ""
             cost = sum(b.cost_usd_micros for b in boxes) / 1_000_000
+            more = self._form(session, tenant, name, "again") if (
+                work and stage.state in AGAIN and "operator" in session.user.roles) else ""
             rows.append(f"<tr><td>{escape(name)}<td class=state>{escape(stage.state)}<td>{pull}<td>{link}"
-                        f"<td>{len(boxes)}<td>{cost:.4f}<td>{escape(stage.reason or '')}")
+                        f"<td>{len(boxes)}<td>{cost:.4f}<td>{escape(stage.reason or '')}{more}")
         return (
             f"<h1>Deliveries of {escape(tenant)}</h1><p>Merge the pull request when its check is green. You can also open the last box and accept its finding. Agencution then merges.</p>"
             "<table><tr><th>Ticket<th>State<th>Change<th>Last box<th>Boxes<th>Cost USD<th>Reason</tr>"
@@ -247,6 +252,11 @@ class Dashboard:
         if action == "delete":
             self.controller.delete(tenant, item, actor, note)
             return item
+        if action == "again":
+            if tenant not in self.flows:
+                raise KeyError(item)
+            self.flows[tenant].again(item, actor, note)
+            return item
         held = self.store.one("finding", tenant, id=item)
         if held is None:
             raise KeyError(item)
@@ -338,7 +348,7 @@ class Dashboard:
                 elif url.path == "/failed":
                     body = app.boxes(session, tenant, dead=True)
                 elif url.path == "/deliveries":
-                    body = app.deliveries(tenant)
+                    body = app.deliveries(session, tenant)
                 elif url.path == "/box":
                     body = app.box(session, tenant, query.get("id", ""))
                 elif url.path == "/search":
@@ -382,9 +392,11 @@ class Dashboard:
                     app.logout(self.key())
                     cookie = f"{COOKIE}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
                     return self.reply(303, Location="/", Set_Cookie=cookie)
-                if action not in ("approve", "stop", "extend", "accept", "refuse", "delete"):
+                if action not in ("approve", "stop", "extend", "accept", "refuse", "delete", "again"):
                     raise KeyError(action)
                 box = app.act(session, action, form)
+                if action == "again":
+                    return self.reply(303, Location="/deliveries?" + urlencode({"tenant": form["tenant"]}))
                 self.reply(303, Location="/box?" + urlencode({"tenant": form["tenant"], "id": box}))
 
         return Handler

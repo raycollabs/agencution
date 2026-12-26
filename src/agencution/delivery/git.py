@@ -4,7 +4,9 @@ import os
 import re
 import subprocess
 import tempfile
+import threading
 import unicodedata
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
@@ -21,12 +23,20 @@ DELETED = "deleted.txt"
 SHORT_NAME = re.compile(r"[^.]{1,6}~[0-9]+(\.[^.]{0,3})?")
 
 
+@dataclass(frozen=True)
+class Pull:
+    # Sample: Priya uses "Squash and merge" for C-2. Read state merged, head C-2 and merged S-1.
+    url: str
+    state: str = "open"
+    head: str = ""
+    base: str = ""
+    merged: str | None = None
+
+
 class PullRequestPort(Protocol):
-    def find(self, branch: str) -> str | None: ...
+    def find(self, branch: str) -> Pull | None: ...
 
     def create(self, branch: str, base: str, title: str, body: str) -> str: ...
-
-    def merged(self, branch: str, commit: str, base: str) -> str | None: ...
 
     def check(self, commit: str, state: str, text: str) -> None: ...
 
@@ -77,6 +87,7 @@ class GitRepository:
     def __init__(self, path: str | Path, main: str = "main", remote: str | None = None) -> None:
         # Sample: Open a bare repository with branch main. With remote origin, read and push that remote.
         self.path, self.main, self.remote = Path(path).resolve(), main, remote
+        self.lock = threading.Lock()
 
     def _git(self, *args: str, data: bytes | None = None, env: dict[str, str] | None = None) -> bytes:
         held = {k: v for k, v in os.environ.items() if k not in REDIRECTS}
@@ -93,7 +104,8 @@ class GitRepository:
         # Sample: Read main. Return its commit ID.
         name = f"refs/heads/{branch or self.main}"
         if self.remote and branch is None:
-            self._git("fetch", "--quiet", self.remote, f"+{name}:{name}")
+            with self.lock:
+                self._git("fetch", "--quiet", self.remote, f"+{name}:{name}")
         return self._git("rev-parse", "--verify", name).decode().strip()
 
     def export(self, commit: str, target: Path) -> None:
@@ -148,8 +160,11 @@ class GitRepository:
                 raise ChangeRefusedError("The list of deleted files has an unsafe path")
         return names
 
-    def commit(self, base: str, change: Path, protected: tuple[str, ...], message: str) -> str:
+    def commit(
+        self, base: str, change: Path, protected: tuple[str, ...], message: str, free: tuple[str, ...] = (),
+    ) -> str:
         # Sample: Put change/refund.py on commit C-1. Repeat it. Return the same commit ID. A script keeps mode 755.
+        # Sample: The folder tests is protected and the new triage test tests/test_gh_7.py is free. Accept that file only.
         guards = _guards(protected)
         scripts = {
             os.fsdecode(line.partition(b"\t")[2])
@@ -178,7 +193,7 @@ class GitRepository:
         if tree == self._git("rev-parse", base + "^{tree}").decode().strip():
             raise ChangeRefusedError("The change has no effect")
         for name in sorted(self.changed(base, tree)):
-            if _guarded(name, guards):
+            if name not in free and _guarded(name, guards):
                 raise ChangeRefusedError("The change touches a protected path: " + name)
         return self._git("commit-tree", tree, "-p", base, "-m", message).decode().strip()
 
@@ -224,6 +239,53 @@ class GitRepository:
             self._git("update-ref", name, commit)
         return True
 
+    def kept(self, branch: str) -> str | None:
+        # Sample: GitHub deleted the branch after the merge. Return its last known commit.
+        try:
+            return self._git("rev-parse", "--verify", "--quiet", f"refs/heads/{branch}").decode().strip()
+        except GitError:
+            return None
+
+    def follow(self, branch: str, commit: str) -> str | None:
+        # Sample: Priya uses "Update branch" on GitHub. The branch is M-1 of C-2 and main. Return M-1.
+        # Sample: Priya adds her own commit C-3. Return None.
+        name = f"refs/heads/{branch}"
+        tip = self._tip(name)
+        if tip in ("", commit):
+            return commit if self.set_branch(branch, commit) else None
+        if self.remote:
+            with self.lock:
+                self._git("fetch", "--quiet", self.remote, f"+{name}:refs/agencution/{branch}")
+        if not self._updated(tip, commit):
+            return None
+        if self.remote:
+            self._git("update-ref", name, tip)
+        return tip
+
+    def _updated(self, tip: str, commit: str) -> bool:
+        # Sample: M-2 joins M-1 and main, and M-1 joins C-2 and main. No file differs from an automatic merge. Return True.
+        main = self.head()
+        for _ in range(50):
+            if tip == commit:
+                return True
+            parents = self._git("rev-list", "--parents", "-n", "1", tip).decode().split()[1:]
+            if len(parents) != 2 or self.base(parents[1], main) != parents[1]:
+                return False
+            try:
+                tree = self._git("merge-tree", "--write-tree", *parents).decode().splitlines()[0]
+            except GitError:
+                return False
+            if tree != self._git("rev-parse", tip + "^{tree}").decode().strip():
+                return False
+            tip = parents[0]
+        return False
+
+    def lines(self, old: str, new: str) -> int:
+        # Sample: The change adds 5 lines and removes 2. Return 7. A binary file counts as 1.
+        rows = self._git("diff", "--numstat", "--no-renames", old, new).decode(errors="replace").splitlines()
+        counts = [row.split("\t")[:2] for row in rows]
+        return sum(int(n) if n.isdigit() else 0 for pair in counts for n in pair) + sum(c == ["-", "-"] for c in counts)
+
     def advance_main(self, commit: str, expected: str) -> bool:
         # Sample: Main moved from C-1 to C-9. Advance from C-1. Return False and keep C-9.
         try:
@@ -239,8 +301,12 @@ class GitRepository:
         return True
 
     def contains(self, commit: str) -> bool:
-        # Sample: Main holds C-2. Return True.
-        return self.base(commit, self.head()) == commit
+        # Sample: Main holds C-2. Return True. A force push removed S-1 and no copy exists. Return False.
+        main = self.head()
+        try:
+            return self.base(commit, main) == commit
+        except GitError:
+            return False
 
     def landed(self, commit: str) -> str | None:
         # Sample: Main gets C-9, then M-1 with C-2, then C-10. Look for C-2. Return M-1.

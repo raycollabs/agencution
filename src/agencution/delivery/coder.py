@@ -50,6 +50,10 @@ class StopError(Exception):
     pass
 
 
+class WaitError(Exception):
+    pass
+
+
 def place(name):
     # Sample: Read src/refund.py. Return its path. Read ../x. Raise ValueError.
     path = (REPO / name).resolve()
@@ -81,7 +85,8 @@ def shell(command, seconds):
 
 
 def ask(messages, tools, settings):
-    # Sample: The gateway answers 503. Wait 2 s and ask again. It answers 402. Raise StopError.
+    # Sample: The gateway answers 503. Wait 2 s and ask again. It answers 402 for the box limit. Raise StopError.
+    # Sample: The 24-hour limit is reached or the model server is off for 30 s. Raise WaitError. The box ends with code 75.
     body = json.dumps({"messages": messages, "tools": tools, "max_tokens": settings["max_tokens"]}).encode()
     for wait in (2, 8, 20, 0):
         request = urllib.request.Request(  # noqa: S310
@@ -92,13 +97,17 @@ def ask(messages, tools, settings):
                 return json.load(reply)["choices"][0]["message"]
         except urllib.error.HTTPError as error:
             text = error.read(2000).decode(errors="replace")
-            if error.code not in (429, 502, 503) or not wait:
+            if error.code == 402 and "24-hour" in text:
+                raise WaitError(text) from None
+            if error.code not in (429, 502, 503):
                 raise StopError(f"The gateway answered {error.code}: {text}") from None
+            if not wait:
+                raise WaitError(f"The gateway answered {error.code}: {text}") from None
         except OSError as error:
             if not wait:
-                raise StopError(f"The gateway is not available: {error}") from None
+                raise WaitError(f"The gateway is not available: {error}") from None
         time.sleep(wait)
-    raise StopError("The gateway gave no reply")
+    raise WaitError("The gateway gave no reply")
 
 
 def work(name, args):
@@ -275,6 +284,9 @@ def main():
         {"triage": triage, "fix": fix, "test": test}[role](ticket, known, settings)
     except StopError as error:
         sys.exit(str(error))
+    except WaitError as error:
+        print(error, file=sys.stderr)
+        sys.exit(75)
 
 
 if __name__ == "__main__":

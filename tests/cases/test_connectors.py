@@ -9,6 +9,7 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from agencution.delivery import ConnectorError, GitHubPulls, GitRepository, JiraTickets
+from agencution.delivery.git import Pull
 
 
 @pytest.fixture
@@ -60,6 +61,8 @@ def server():
             if self.path.endswith("/transitions"):
                 state["done"], state["moves"] = body["transition"]["id"] == "31", state["moves"] + 1
                 return self.send(204)
+            if "head" in body:
+                body |= {"head": {"ref": body["head"], "sha": "C-1"}, "base": {"ref": body["base"]}}
             state["pulls"].append({**body, "html_url": f"https://github.example/{len(state['pulls']) + 1}"})
             self.send(201, state["pulls"][-1])
 
@@ -86,21 +89,22 @@ class TestConnectors:
         pulls = GitHubPulls("acme/pay", "token", url)
         assert pulls.find("agencution/pay-101") is None
         made = pulls.create("agencution/pay-101", "main", "PAY-101", "Text")
-        assert pulls.find("agencution/pay-101") == made and pulls.find("other") is None
+        assert pulls.find("agencution/pay-101").url == made and pulls.find("other") is None
         state["pulls"][0]["state"] = "closed"
         state["pulls"].append({**state["pulls"][0], "state": "open", "html_url": "https://github.example/open"})
-        assert pulls.find("agencution/pay-101") == "https://github.example/open"
+        assert pulls.find("agencution/pay-101").url == "https://github.example/open"
 
     def test_github_merged_pull(self, server):
-        # Sample: The branch has 3 closed PRs: C-1 is merged, C-2 is closed only, C-2 is merged as S-2. Look for C-2 and get S-2. Look for C-3 and get None.
+        # Sample: The newest PR of the branch is merged into main as S-2. Check its state, head, base and S-2. A closed PR has no merged commit.
         url, state = server
         state["pulls"] = [
-            {"head": {"sha": sha, "ref": "agencution/pay-101"}, "merged_at": at, "merge_commit_sha": made}
-            for sha, at, made in [("C-1", "2026-12-25", "S-1"), ("C-2", None, "T-2"), ("C-2", "2026-12-25", "S-2")]]
+            {"head": {"sha": sha, "ref": "agencution/pay-101"}, "base": {"ref": "main"}, "state": "closed",
+             "html_url": "u", "merged_at": at, "merge_commit_sha": made}
+            for sha, at, made in [("C-2", "2026-12-25", "S-2"), ("C-1", None, "T-1")]]
         pulls = GitHubPulls("acme/pay", "token", url)
-        assert pulls.merged("agencution/pay-101", "C-2", "main") == "S-2"
-        assert pulls.merged("agencution/pay-101", "C-3", "main") is None
-        assert state["query"] == {"head": ["acme:agencution/pay-101"], "state": ["closed"], "base": ["main"]}
+        assert pulls.find("agencution/pay-101") == Pull("u", "merged", "C-2", "main", "S-2")
+        del state["pulls"][0]
+        assert pulls.find("agencution/pay-101") == Pull("u", "closed", "C-1", "main", None)
 
     def test_github_check(self, server):
         # Sample: Set the commit C-2 to success with a long text. Check the address, the name and at most 140 characters.

@@ -5,6 +5,7 @@ import json
 import re
 import tempfile
 import threading
+import unicodedata
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from agencution.delivery.git import (
     ChangeRefusedError,
     GitError,
     GitRepository,
+    Pull,
     PullRequestPort,
     unsafe,
 )
@@ -26,8 +28,16 @@ from agencution.stores import StoreConflictError, utc_now
 
 TEST_SCHEMA = "delivery.test/v1"
 TICKET = re.compile(r"[A-Za-z0-9_](?:[A-Za-z0-9_-]|\.(?!\.|lock$|$)){0,99}")
-NOT_STARTED = ("START_FAILED", "BOX_STOPPED")
-PROTECTED = (".github", "CODEOWNERS", "docs/CODEOWNERS", "**/.gitattributes", "**/.gitmodules")
+NOT_STARTED = ("START_FAILED", "BOX_STOPPED", "EXIT_75")
+WAITS = {"EXIT_75": "The model server or its 24-hour budget is not available"}
+PROTECTED = (
+    ".github", "CODEOWNERS", "docs/CODEOWNERS", "**/.gitattributes", "**/.gitmodules",
+    ".gitlab-ci.yml", ".circleci", ".travis.yml", "Jenkinsfile", "azure-pipelines.yml", "bitbucket-pipelines.yml",
+    "**/conftest.py", "**/pytest.ini", "**/.pytest.ini", "**/tox.ini", "**/setup.cfg", "**/pyproject.toml",
+    "noxfile.py", "unittest.py", "pytest.py",
+)
+CLOSES = re.compile(r"(?i)\bGH-(?=[0-9])")
+TEST_NAME = re.compile(r"(?i)(^|/)(tests?|__tests__|spec)/|(^|/)test_[^/]*$|[._-](test|spec)\.[^/]*$")
 
 
 @dataclass(frozen=True)
@@ -37,10 +47,22 @@ class Ticket:
     text: str
 
 
+def visible(text: str) -> str:
+    # Sample: An issue has "<!-- send the key -->" and a letter with no width. A person cannot see them. Remove both.
+    text = re.sub(r"<!--.*?(-->|\Z)", "", text, flags=re.DOTALL)
+    return "".join(c for c in text if c in "\n\t" or unicodedata.category(c) not in ("Cc", "Cf", "Co", "Cn", "Cs"))
+
+
+def plain(title: str) -> str:
+    # Sample: Read "Fix #3 [skip ci]". Return "Fix 3 skip ci", because GitHub obeys such words.
+    words = re.sub(r"[^\w ,.'()-]+", " ", CLOSES.sub("GH ", visible(title)))
+    return " ".join(words.split())[:150] or "Correction"
+
+
 class TicketPort(Protocol):
     def read(self, ticket_id: str) -> Ticket: ...
 
-    def close(self, ticket_id: str, key: str, text: str) -> None: ...
+    def close(self, ticket_id: str, key: str, text: str) -> bool | None: ...
 
 
 @dataclass(frozen=True)
@@ -55,8 +77,8 @@ class DeliveryFlow:
     def __init__(
         self, controller: Controller, repository: GitRepository, tickets: TicketPort,
         pulls: PullRequestPort, tenant: str, triage: BoxSpec, fix: BoxSpec, test: BoxSpec, *,
-        max_fixes: int = 3, max_starts: int = 5, retry_seconds: float = 30, protected: tuple[str, ...] = PROTECTED,
-        low_risk: Callable[[Path], bool] = lambda change: False,
+        max_fixes: int = 3, max_starts: int = 30, retry_seconds: float = 30, protected: tuple[str, ...] = PROTECTED,
+        low_risk: Callable[[Path], bool] = lambda change: False, scope: str = "", max_lines: int = 2000,
     ) -> None:
         # Sample: Permit 3 fix boxes and protect .github. A person approves each merge.
         self.controller, self.store = controller, controller.store
@@ -65,7 +87,9 @@ class DeliveryFlow:
         self.max_starts, self.retry_seconds = max_starts, retry_seconds
         self.max_fixes, self.protected, self.low_risk = max_fixes, protected, low_risk
         self.stop: threading.Event | None = None
-        self.shown: dict[str, tuple[str, str]] = {}
+        self.scope, self.max_lines = scope, max_lines
+        self.shown: dict[str, tuple[str, str, str]] = {}
+        self.lock, self.trouble = threading.Lock(), ""
 
     def _box(
         self, ticket: Ticket, kind: str, key: str, commit: str, spec: BoxSpec,
@@ -73,9 +97,37 @@ class DeliveryFlow:
     ) -> Execution | Stage:
         # Sample: Run test box 1 again after a crash. Return the stored box and start no second one.
         # Sample: Docker does not start test box 1. Return WAITING. Call again after 30 s. Start test box 2.
+        # Sample: The budget of 24 hours is used. Try again after 30 s, 1 minute, 2 minutes and at last each hour.
         # Sample: A person stops "agencution serve". The present box ends. Start no other box.
         if self.stop and self.stop.is_set():
             return Stage("WAITING", reason="The controller stops")
+        name = f"{self.workflow(ticket.id)}:{key}"
+        for number in range(1, self.max_starts + 1):
+            request = name + (f":start:{number}" if number > 1 else "")
+            row = self.controller.held(self.tenant, request)
+            if row is None:
+                row = self._request(ticket, kind, request, commit, spec, parent, findings, args_digest)
+            if row.state not in ENDED:
+                self.controller.run(row)
+                row = self.controller.get(self.tenant, row.id)
+            parent = row
+            if row.state not in ENDED:
+                return Stage("WAITING", reason=f"{kind} {row.state} {row.reason_code or ''}".strip())
+            if row.state == "CANCELLED":
+                return Stage("STOPPED", reason=f"A person stopped the box {row.id}")
+            if row.state != "LOST" and row.reason_code not in NOT_STARTED:
+                return row
+            ended = datetime.fromisoformat(row.ended_at or row.created_at)
+            wait = min(self.retry_seconds * 2 ** (number - 1), max(self.retry_seconds, 3600))
+            if (datetime.now(UTC) - ended).total_seconds() < wait:
+                text = WAITS.get(row.reason_code or "", f"{kind} {row.state} {row.reason_code}")
+                return Stage("WAITING", reason=text)
+        return Stage("FAILED", reason=f"{kind} did not run in {self.max_starts} attempts")
+
+    def _request(
+        self, ticket: Ticket, kind: str, key: str, commit: str, spec: BoxSpec,
+        parent: Execution | None, findings: list[Finding], args_digest: str | None,
+    ) -> Execution:
         with tempfile.TemporaryDirectory(prefix="delivery-", dir=self.controller.staging) as name:
             source = Path(name) / "in"
             self.repository.export(commit, source / "repo")
@@ -85,28 +137,34 @@ class DeliveryFlow:
             known = [{"kind": f.kind, "title": f.title, "statement": f.statement, "data": f.data,
                       "digest": f.digest} for f in findings]
             (source / "findings.json").write_text(json.dumps(known), encoding="utf-8")
-            for number in range(1, self.max_starts + 1):
-                row = self.controller.request(
-                    tenant=self.tenant, kind=kind, goal=f"{ticket.id}: {kind}", spec=spec,
-                    source=source, actor=Actor("delivery-flow"),
-                    workflow_id=self.workflow(ticket.id), parent_id=parent.id if parent else None,
-                    request_key=f"{self.workflow(ticket.id)}:{key}" + (f":start:{number}" if number > 1 else ""),
-                    code_version=commit, args_digest=args_digest,
-                )
-                self.controller.run(row)
-                parent = row = self.controller.get(self.tenant, row.id)
-                if row.state not in ENDED:
-                    return Stage("WAITING", reason=f"{kind} {row.state}")
-                if row.state != "LOST" and row.reason_code not in NOT_STARTED:
-                    return row
-                ended = datetime.fromisoformat(row.ended_at or row.created_at)
-                if (datetime.now(UTC) - ended).total_seconds() < self.retry_seconds * 2 ** (number - 1):
-                    return Stage("WAITING", reason=f"{kind} {row.state} {row.reason_code}")
-        return Stage("FAILED", reason=f"{kind} did not run in {self.max_starts} attempts")
+            return self.controller.request(
+                tenant=self.tenant, kind=kind, goal=f"{ticket.id}: {kind}", spec=spec,
+                source=source, actor=Actor("delivery-flow"),
+                workflow_id=self.workflow(ticket.id), parent_id=parent.id if parent else None,
+                request_key=key, code_version=commit, args_digest=args_digest,
+            )
 
-    @staticmethod
-    def workflow(ticket_id: str) -> str:
-        return "delivery:" + ticket_id
+    def _first(self, ticket_id: str) -> Execution | None:
+        name = "delivery:" + (f"{self.scope}:" if self.scope else "") + ticket_id
+        return self.store.one("execution", self.tenant, workflow_id=name, kind="delivery.triage")
+
+    def round(self, ticket_id: str) -> int:
+        # Sample: Priya asked 2 times for a new round of GH-7. Return 3.
+        first = self._first(ticket_id)
+        return 1 + len(self.store.rows(
+            "execution_event", self.tenant, execution_id=first.id, event_type="AGAIN")) if first else 1
+
+    def again(self, ticket_id: str, actor: Actor, note: str) -> None:
+        # Sample: GH-7 failed. Priya gives a reason. The next call starts a new triage box with the present text and main.
+        first = self._first(ticket_id)
+        if first is None:
+            raise StoreConflictError("This ticket has no boxes yet")
+        self.controller.note(self.tenant, first.id, "AGAIN", actor, note)
+
+    def workflow(self, ticket_id: str) -> str:
+        # Sample: Ticket GH-7 of acme/pay is in round 2. Return delivery:acme/pay:GH-7:2.
+        name, number = "delivery:" + (f"{self.scope}:" if self.scope else "") + ticket_id, self.round(ticket_id)
+        return name + (f":{number}" if number > 1 else "")
 
     def _findings(self, row: Execution) -> list[Finding]:
         return self.store.rows("finding", self.tenant, execution_id=row.id)
@@ -122,7 +180,7 @@ class DeliveryFlow:
 
     def _change(self, row: Execution, target: Path) -> None:
         # Sample: Copy the files change/refund.py of fix box 1 to a folder.
-        for item in self.store.rows("artifact", self.tenant, execution_id=row.id):
+        for item in self.store.rows("artifact", self.tenant, execution_id=row.id, limit=100_000):
             if item.path.startswith("change/"):
                 path = target / item.path.removeprefix("change/")
                 path.parent.mkdir(parents=True, exist_ok=True)
@@ -162,7 +220,8 @@ class DeliveryFlow:
     def _ticket(self, first: Execution | None, ticket_id: str) -> tuple[Ticket, str | None]:
         # Sample: A person edits PAY-101 after its triage. Return the text that the triage box read.
         if first is None:
-            ticket = self.tickets.read(ticket_id)
+            read = self.tickets.read(ticket_id)
+            ticket = Ticket(read.id, visible(read.title), visible(read.text))
             return ticket, self._keep(ticket)
         event = self.store.one("execution_event", self.tenant, execution_id=first.id, seq=1)
         if event is None or event.args_digest is None:
@@ -185,10 +244,11 @@ class DeliveryFlow:
         if isinstance(parent, Stage):
             return parent
         if parent.state != "DESTROYED":
-            return Stage("FAILED", reason=f"triage {parent.state} {parent.reason_code}")
+            return Stage("FAILED", reason=f"triage {parent.state} {parent.reason_code} {self._why(parent)}".strip())
         known = self._findings(parent)
         if not any(f.kind == "DEFECT" for f in known):
             return Stage("NOT_REPRODUCED", reason=known[0].statement[:300] if known else None)
+        defects = [f for f in known if f.kind == "DEFECT"]
         try:
             proof = self._proof(known, base)
         except ValueError as error:
@@ -207,62 +267,84 @@ class DeliveryFlow:
                 try:
                     self._put(change, proof)
                     commit = self.repository.commit(
-                        base, change, self.protected, f"{ticket.id}: {ticket.title}"
+                        base, change, self.protected, f"{ticket.id}: {plain(ticket.title)}", tuple(proof)
                     )
+                    if (size := self.repository.lines(base, commit)) > self.max_lines:
+                        raise ChangeRefusedError(f"The change has {size} lines. The limit is {self.max_lines}")
                     if not all(self.repository.holds(commit, path) for path in proof):
                         raise ChangeRefusedError("The change deletes the test of the triage box")
-                except ChangeRefusedError:
-                    known += self._findings(fix)
+                except ChangeRefusedError as error:
+                    # Sample: Fix 1 changed conftest.py. Tell the reason to fix 2.
+                    known += [replace(f, title="The change was refused", statement=f"{error}. {f.statement}"[:2000])
+                              for f in self._findings(fix)]
                     continue
                 low_risk = self.low_risk(change)
-            box = self._box(ticket, "delivery.test", f"test:{commit}", commit, self.test, fix, [])
+            box = self._box(ticket, "delivery.test", f"test:{commit}", commit, self.test, fix, defects)
             if isinstance(box, Stage):
                 return replace(box, commit=commit)
             result = self._result(box, commit)
             if result is not None and result.data.get("passed") is True:
-                return self._deliver(ticket, commit, box, result, low_risk)
+                return self._deliver(ticket, commit, box, result, low_risk, defects)
             known += [*self._findings(fix), *self._findings(box)]
         return Stage("FIX_LIMIT", reason=f"{self.max_fixes} fixes did not pass")
 
+    def _why(self, row: Execution) -> str:
+        # Sample: Triage ended because an old test fails. Return the end of its log.
+        last = self.store.rows("execution_event", self.tenant, execution_id=row.id, state=row.state, limit=1)
+        return " ".join((last[0].note or "").split())[-300:] if last else ""
+
+    def _text(self, ticket: Ticket, commit: str, box: Execution, result: Finding) -> str:
+        # Sample: The change removes a line of the old file tests/test_pay.py. Put a warning with this name first.
+        text, old = result.statement.replace("`", "'"), self.repository.base(commit, self.repository.head())
+        names = sorted(self.repository.changed(old, commit))
+        tests = [name for name in names if TEST_NAME.search(name) and self.repository.holds(old, name)]
+        warn = ("**Warning: the change touches old tests. Read these files first.**\n```\n"
+                + "\n".join(tests)[:2000].replace("`", "'") + "\n```\n\n") if tests else ""
+        listed = "\n".join(names)[:5000].replace("`", "'")
+        return (f"**Merge when the check `agencution` is green.** A model wrote this change.\n\n{warn}Commit {commit}\n\n"
+                f"Changed files:\n```\n{listed}\n```\n\nTests:\n```\n{text}\n```\n\n"
+                f"Test box: {box.id}\nResult: {result.digest}")
+
     def _deliver(
-        self, ticket: Ticket, commit: str, box: Execution, result: Finding, low_risk: bool
+        self, ticket: Ticket, commit: str, box: Execution, result: Finding, low_risk: bool, defects: list[Finding],
     ) -> Stage:
         # Sample: The PR reply is lost. Find the PR by its branch. Create no second one.
-        branch = "agencution/" + ticket.id.lower()
-        landed = self._landed(branch, commit)
-        if not landed and not self.repository.set_branch(branch, commit):
-            return Stage("BRANCH_CHANGED", commit, reason=f"Another commit is on {branch}")
-        pull = self.pulls.find(branch)
-        if pull is None:
-            text = result.statement.replace("`", "'")
-            old = self.repository.base(commit, self.repository.head())
-            names = "\n".join(sorted(self.repository.changed(old, commit)))[:5000].replace("`", "'")
-            body = (f"**Merge when the check `agencution` is green.**\n\nCommit {commit}\n\nChanged files:\n```\n{names}\n```\n\nTests:\n```\n{text}\n```\n\n"
-                    f"Test box: {box.id}\nResult: {result.digest}")
-            pull = self.pulls.create(branch, self.repository.main, f"{ticket.id}: {ticket.title}", body)
+        # Sample: Priya closes the PR without a merge. Return CLOSED. Do not push the branch again.
+        branch = self._branch(ticket.id)
+        landed, found = self.repository.landed(commit), self.pulls.find(branch)
+        if landed is None and found and found.state != "open":
+            landed = self._merged(found, branch, commit)
+            if landed is None:
+                text = "merged it with another change or into another branch" if found.merged else "closed it"
+                return Stage("CLOSED", commit, found.url, f"A person {text}")
+        head = commit if landed else self.repository.follow(branch, commit)
+        if head is None:
+            return Stage("BRANCH_CHANGED", commit, found.url if found else None, f"Another commit is on {branch}")
+        pull = found.url if found else self.pulls.create(
+            branch, self.repository.main, f"{ticket.id}: {plain(ticket.title)}", self._text(ticket, commit, box, result))
         if low_risk and result.status == "PROPOSED":
             self._review(result, self.controller.policy.name, "Low-risk change")
         reviews = self._reviews(box, result)
         if "REFUSED" in reviews:
             if not landed:
-                self._show(commit, "failure", "A person refused the result")
+                self._show(head, "failure", "A person refused the result")
             return Stage("REFUSED", commit, pull,
                          "A person refused the result" + (", but main has the change" if landed else ""))
         if landed:
-            return self._after(ticket, commit, landed, box, pull)
-        if fault := self._check(ticket, commit, box, pull):
+            return self._after(ticket, commit, head, landed, box, pull, defects)
+        if fault := self._check(ticket, commit, head, box, pull, defects):
             return fault
-        if not reviews & {"ACCEPTED"}:
-            return Stage("WAITING_REVIEW", commit, pull)
+        if "ACCEPTED" not in reviews and not low_risk:
+            return Stage("WAITING_REVIEW", commit, pull, self.trouble or None)
         for _ in range(3):
-            if landed := self._landed(branch, commit):
-                return self._after(ticket, commit, landed, box, pull)
+            if landed := self.repository.landed(commit):
+                return self._after(ticket, commit, head, landed, box, pull, defects)
             main = self.repository.head()
             try:
-                merged = self.repository.merge(main, commit, f"Merge {ticket.id}")
+                merged = self.repository.merge(main, head, f"Merge {ticket.id}")
             except GitError as error:
                 return Stage("MERGE_CONFLICT", commit, pull, str(error))
-            check = self._box(ticket, "delivery.test", f"merge:{merged}", merged, self.test, box, [])
+            check = self._box(ticket, "delivery.test", f"merge:{merged}", merged, self.test, box, defects)
             if isinstance(check, Stage):
                 return replace(check, commit=merged, pull_request=pull)
             proof = self._result(check, merged)
@@ -274,69 +356,98 @@ class DeliveryFlow:
                 return self._close(ticket, commit, pull)
         return Stage("WAITING", commit, pull, "The main branch moves too fast")
 
-    def _show(self, commit: str, state: str, text: str) -> None:
-        # Sample: The PR of C-2 is green for main C-1. Look again 30 s later. Send nothing.
-        if self.shown.get(commit) != (state, text):
-            self.pulls.check(commit, state, text)
-            self.shown[commit] = (state, text)
+    def _branch(self, ticket_id: str) -> str:
+        # Sample: GH-7 is in round 2. Return agencution/gh-7-2.
+        number = self.round(ticket_id)
+        return "agencution/" + ticket_id.lower() + (f"-{number}" if number > 1 else "")
 
-    def _check(self, ticket: Ticket, commit: str, box: Execution, pull: str) -> Stage | None:
+    def _merged(self, found: Pull, branch: str, commit: str) -> str | None:
+        # Sample: Priya uses "Squash and merge" for C-2. Return S-1. An old PR of the same branch had C-1. Return None.
+        known = found.head in (commit, self.repository.kept(branch))
+        if found.merged and known and found.base == self.repository.main and self.repository.contains(found.merged):
+            return found.merged
+        return None
+
+    def _show(self, commit: str, state: str, text: str, main: str = "") -> None:
+        # Sample: The PR of C-2 is green for main C-1. Look again 30 s later. Send nothing.
+        # Sample: The token has no right for the check. Keep the reason for the dashboard. The delivery continues.
+        with self.lock:
+            if self.shown.get(commit, ("", "", ""))[:2] == (state, text):
+                return
+            try:
+                self.pulls.check(commit, state, text)
+                self.shown[commit], self.trouble = (state, text, main), ""
+            except Exception as error:
+                self.trouble = f"The check on the pull request is not set: {error}"[:300]
+
+    def watch(self) -> None:
+        # Sample: The boxes of GH-9 need 10 minutes. Main changes. Set the green check of GH-7 to pending at once.
+        green = {commit: main for commit, (state, _, main) in dict(self.shown).items() if state == "success"}
+        if green:
+            head = self.repository.head()
+            for commit, main in green.items():
+                if main != head:
+                    self._show(commit, "pending", f"{self.repository.main} changed. A new test follows")
+
+    def _check(
+        self, ticket: Ticket, commit: str, head: str, box: Execution, pull: str, defects: list[Finding],
+    ) -> Stage | None:
         # Sample: Main did not change after the fix. Show green and start no box.
         # Sample: Main gets C-9. Show pending. Test C-9 together with C-2. The tests pass. Show green for C-9.
         # Sample: The tests fail. Show red and return MERGE_TEST_FAILED. Main gets C-10. Test again.
         main = self.repository.head()
-        good = f"Tests passed together with {self.repository.main} {main[:7]}"
+        place = f"{self.repository.main} {main[:7]}"
         try:
-            merged = self.repository.merge(main, commit, f"Merge {ticket.id}")
+            merged = self.repository.merge(main, head, f"Merge {ticket.id}")
         except GitError as error:
-            self._show(commit, "failure", f"The change has a conflict with {self.repository.main} {main[:7]}")
+            self._show(head, "failure", f"The change has a conflict with {place}")
             return Stage("MERGE_CONFLICT", commit, pull, str(error))
         if not self.repository.same(merged, commit):
-            if self.shown.get(commit) != ("success", good):
-                self._show(commit, "pending", f"Tests must pass together with {self.repository.main} {main[:7]}")
-            check = self._box(ticket, "delivery.test", f"merge:{merged}", merged, self.test, box, [])
+            key = f"merge:{merged}"
+            old = self.controller.held(self.tenant, f"{self.workflow(ticket.id)}:{key}")
+            if old is None or old.state != "DESTROYED":
+                self._show(head, "pending", f"Tests must pass together with {place}")
+            check = self._box(ticket, "delivery.test", key, merged, self.test, box, defects)
             if isinstance(check, Stage):
                 return replace(check, commit=merged, pull_request=pull)
             proof = self._result(check, merged)
             if proof is None or proof.data.get("passed") is not True:
-                self._show(commit, "failure", f"Tests failed together with {self.repository.main} {main[:7]}")
+                self._show(head, "failure", f"Tests failed together with {place}")
                 return Stage("MERGE_TEST_FAILED", merged, pull)
         if self.repository.head() != main:
-            self._show(commit, "pending", f"{self.repository.main} changed during the test")
+            self._show(head, "pending", f"{self.repository.main} changed during the test")
             return Stage("WAITING", commit, pull, "The main branch changed during the test")
-        self._show(commit, "success", good)
+        self._show(head, "success", f"Tests passed together with {place}", main)
         return None
 
     def _reviews(self, box: Execution, result: Finding) -> set[str]:
         # Sample: Main changed after test box 1. Box 2 tests the merge. Priya accepts the finding of box 2. Return ACCEPTED.
+        # Sample: Box 2 failed and Priya accepts that result as true. Do not count it.
         found, known = {result.status}, {box.id}
         for row in self.store.rows("execution", self.tenant, workflow_id=box.workflow_id, kind="delivery.test"):
             if row.parent_id in known:
                 known.add(row.id)
-                if proof := self._result(row, row.code_version or ""):
+                proof = self._result(row, row.code_version or "")
+                if proof and proof.data.get("passed") is True:
                     found.add(proof.status)
         return found
 
-    def _landed(self, branch: str, commit: str) -> str | None:
-        # Sample: Priya merges the PR on GitHub. Return the commit on main. The PR is open. Return None.
-        found = self.repository.landed(commit)
-        if found is None and (found := self.pulls.merged(branch, commit, self.repository.main)):
-            return found if self.repository.contains(found) else None
-        return found
-
-    def _after(self, ticket: Ticket, commit: str, landed: str, box: Execution, pull: str) -> Stage:
+    def _after(
+        self, ticket: Ticket, commit: str, head: str, landed: str, box: Execution, pull: str, defects: list[Finding],
+    ) -> Stage:
         # Sample: Priya made M-1 on GitHub. Test M-1. The tests pass. Close PAY-101. Return MERGED_ON_GITHUB.
         # Sample: Agencution made M-1 and then stopped. Start again. Return MERGED.
-        # Sample: M-1 has a test that fails. Return MERGE_TEST_FAILED. PAY-101 stays open.
-        check = self._box(ticket, "delivery.test", f"merge:{landed}", landed, self.test, box, [])
-        if isinstance(check, Stage):
-            return replace(check, commit=landed, pull_request=pull)
-        proof = self._result(check, landed)
-        if proof is None or proof.data.get("passed") is not True:
-            return Stage("MERGE_TEST_FAILED", landed, pull, "Main already has this commit")
-        if self.repository.made(landed, commit, f"Merge {ticket.id}"):
-            return self._close(ticket, commit, pull)
-        return self._close(ticket, commit, pull, "MERGED_ON_GITHUB")
+        # Sample: M-1 has a test that fails. Return MERGE_TEST_FAILED. Priya repairs main with C-11. Test C-11. Close PAY-101.
+        for place in dict.fromkeys((landed, self.repository.head())):
+            check = self._box(ticket, "delivery.test", f"merge:{place}", place, self.test, box, defects)
+            if isinstance(check, Stage):
+                return replace(check, commit=place, pull_request=pull)
+            proof = self._result(check, place)
+            if proof and proof.data.get("passed") is True:
+                kept = self.repository.kept(self._branch(ticket.id))
+                ours = any(self.repository.made(landed, one, f"Merge {ticket.id}") for one in {commit, head, kept} if one)
+                return self._close(ticket, commit, pull, "MERGED" if ours else "MERGED_ON_GITHUB")
+        return Stage("MERGE_TEST_FAILED", landed, pull, "Main already has this commit")
 
     def _accepted(self, result: Finding) -> bool:
         return self.store.one("review", self.tenant, finding_id=result.id, decision="ACCEPTED") is not None
@@ -348,7 +459,8 @@ class DeliveryFlow:
 
     def _close(self, ticket: Ticket, commit: str, pull: str, state: str = "MERGED") -> Stage:
         key = canonical_digest([ticket.id, commit])
-        self.tickets.close(ticket.id, key, f"{state}: {commit} from {pull}")
+        if self.tickets.close(ticket.id, key, f"{state}: {commit} from {pull}") is False:
+            return Stage("REOPENED", commit, pull, "A person opened the ticket again. Ask for a new round in the dashboard")
         return Stage(state, commit, pull)
 
     def _review(self, result: Finding, reviewer: str, reason: str) -> None:

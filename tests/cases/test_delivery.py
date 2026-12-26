@@ -9,7 +9,7 @@ import pytest
 
 from agencution.boxes import ActionDeniedError, Actor, BoxSpec, RuntimeUnavailableError
 from agencution.delivery import DeliveryFlow, GitRepository, Ticket
-from agencution.delivery.git import GitError
+from agencution.delivery.git import GitError, Pull
 from agencution.records import Review
 from agencution.stores import StoreConflictError, utc_now
 
@@ -73,10 +73,12 @@ class Pulls:
         self.made, self.lose_reply, self.squash, self.checks = [], False, None, []
 
     def find(self, branch):
-        return next((f"PR-{n}" for n, b in enumerate(self.made, 1) if b == branch), None)
-
-    def merged(self, branch, commit, base):
-        return self.squash
+        # Sample: The PR of the branch is open. After "Squash and merge", it is merged as S-1.
+        number = next((n for n, b in enumerate(self.made, 1) if b == branch), None)
+        if number is None:
+            return None
+        head = self.repo.kept(branch) or ""
+        return Pull(f"PR-{number}", "merged" if self.squash else "open", head, "main", self.squash)
 
     def check(self, commit, state, text):
         self.checks.append((commit, state, text))
@@ -113,7 +115,9 @@ def flow(build, tmp_path):
                        frozenset({"delivery.triage", "delivery.fix", "delivery.test"}))
     object.__setattr__(c.policy, "auto_accept_kinds", frozenset())
     made = [BoxSpec(image=IMAGE, command=("python", "-c", code)) for code in (TRIAGE, FIX, TEST)]
-    return DeliveryFlow(c, GitRepository(bare), Tickets(), Pulls(), "pay", *made)
+    made = DeliveryFlow(c, GitRepository(bare), Tickets(), Pulls(), "pay", *made)
+    made.pulls.repo = made.repository
+    return made
 
 
 def kinds(flow):
@@ -208,7 +212,7 @@ class TestDelivery:
         assert flow.advance("PAY-101").state == "MERGED_ON_GITHUB" and kinds(flow).count("test") == 3
 
     def test_check_follows_main(self, flow):
-        # Sample: The PR is green. Main gets a note, then a test that fails, then no such test. Check green, pending and green, pending and red, pending and green. A second look sends nothing.
+        # Sample: The PR is green. Main gets a note, then a test that fails, then no such test. Check green, pending and green, pending and red, green. A second look sends nothing.
         repo = flow.repository
         stage, states = flow.advance("PAY-101"), lambda: [state for _, state, _ in flow.pulls.checks]
         assert states() == ["success"] and repo.head()[:7] in flow.pulls.checks[0][2]
@@ -220,8 +224,8 @@ class TestDelivery:
              "import unittest\nclass N(unittest.TestCase):\n    def test_n(self):\n        self.fail('no')\n")
         assert flow.advance("PAY-101").state == "MERGE_TEST_FAILED" and states()[3:] == ["pending", "failure"]
         assert repo.advance_main(good, repo.head())
-        assert flow.advance("PAY-101") == stage and states()[5:] == ["pending", "success"]
-        assert flow.advance("PAY-101") == stage and len(states()) == 7 and kinds(flow).count("test") == 4
+        assert flow.advance("PAY-101") == stage and states()[5:] == ["success"]
+        assert flow.advance("PAY-101") == stage and len(states()) == 6 and kinds(flow).count("test") == 4
         assert {commit for commit, _, _ in flow.pulls.checks} == {stage.commit} and flow.tickets.closed == {}
 
     def test_check_conflict(self, flow):
