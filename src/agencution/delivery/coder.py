@@ -139,7 +139,10 @@ def talk(messages, tools, settings, ends):
     # Sample: The model calls read_file, then finish. Run read_file. Pass finish to its own function. Return its result.
     names = {t["function"]["name"] for t in tools}
     with open(OUT / "transcript.jsonl", "a", encoding="utf-8") as log:
-        for _ in range(settings["max_turns"]):
+        for turn in range(settings["max_turns"]):
+            # Sample: The agent used 30 of 40 turns. Tell it to end the work.
+            if turn and settings["max_turns"] - turn == 10:
+                messages.append({"role": "user", "content": "You have 10 turns left. Use the last step soon."})
             answer = ask(messages, tools, settings)
             messages.append(answer)
             calls = answer.get("tool_calls") or []

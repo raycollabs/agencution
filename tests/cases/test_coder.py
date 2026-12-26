@@ -87,6 +87,11 @@ def notes(flow):
     return [(e.execution_id, e.state, e.reason_code, e.note) for e in flow.store.rows("execution_event", "pay")]
 
 
+def told_last(body):
+    # Sample: The last message is a notice of the turns. Return the last tool result before it.
+    return [m for m in body["messages"] if m["role"] == "tool"][-1]
+
+
 class TestCoder:
     def test_ticket_to_merge(self, flow, model):
         # Sample: The model reads refund.py, sends a test, corrects the file. Check the review, the exact change, the cost and the merge.
@@ -96,7 +101,7 @@ class TestCoder:
         assert (stage.state, stage.pull_request) == ("WAITING_REVIEW", "https://github.example/1"), (stage, notes(flow))
         told = [m["content"] for m in model.seen[-1]["messages"] if m["role"] == "tool"]
         assert told[0].startswith("Exit code 1\n0"), told
-        assert "not in the repository" in json.dumps(model.seen[2]["messages"][-1])
+        assert "not in the repository" in json.dumps(told_last(model.seen[2]))
         assert flow.repository.changed(flow.repository.head(), stage.commit) == {"refund.py", "tests/test_gh_7.py"}
         assert show(flow, stage.commit, "tests/test_gh_7.py") == PROOF
         body = flow.pulls.made["agencution/gh-7"]
@@ -111,7 +116,7 @@ class TestCoder:
         weak = ("write_file", {"path": "tests/test_gh_7.py", "text": ""})
         model.script = [SUBMIT, SUBMIT, *[weak, DONE, DONE, DONE, DONE] * 2]
         assert flow.advance("GH-7").state == "FIX_LIMIT", notes(flow)
-        assert flow.pulls.made == {} and "test_once" in json.dumps(model.seen[4]["messages"][-1])
+        assert flow.pulls.made == {} and "test_once" in json.dumps(told_last(model.seen[4]))
         assert [f.kind for f in flow.store.rows("finding", "pay")] == ["DEFECT", "LESSON", "LESSON"]
 
     def test_test_with_wrong_check(self, flow, model):
@@ -123,6 +128,13 @@ class TestCoder:
         first = json.dumps(model.seen[3]["messages"])
         assert "It expects 9 rows" in first and ", 9)" in first
         assert show(flow, stage.commit, "tests/test_gh_7.py") == PROOF
+
+    def test_few_turns_left(self, flow, model):
+        # Sample: The agent has 12 turns and reads files only. Check one message about 10 turns after turn 2. Check FAILED.
+        model.script = [("list_files", {})] * 12
+        assert flow.advance("GH-7").state == "FAILED"
+        sent = [sum("10 turns left" in str(m["content"]) for m in body["messages"]) for body in model.seen]
+        assert sent == [0, 0] + [1] * 10
 
     def test_wrong_triage_test(self, flow, model):
         # Sample: The first test passes, so it shows no defect. The model then says that there is no defect. Check NOT_REPRODUCED and its reason.
