@@ -17,7 +17,7 @@
 ## Limits
 
 - Docker shares the host kernel. A kernel fault can break the isolation. Use a virtual machine for hostile code.
-- To use gVisor, install it and set `container_runtime = "runsc"` in `[runtime]`. If it is absent, the box does not start. The tests do not run with gVisor.
+- To use gVisor, install it and set `container_runtime = "runsc"` in `[runtime]`. If it is absent, the box does not start. One CI job runs the box, network, gateway and agent tests in gVisor.
 - One namespace must have one store. The default namespace comes from the path of the staging folder. If you set `namespace`, use another value for each project.
 - The secret check finds common forms only. It does not find all private data.
 - A test box runs the code that it tests. Hostile code in that box can write a false test result. A person must review the change before the merge.

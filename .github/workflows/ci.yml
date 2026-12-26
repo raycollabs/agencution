@@ -55,6 +55,31 @@ jobs:
       - run: docker build -q -t agencution-lake:test docker/lake
       - run: python -m pytest -q ${{ matrix.part }}
 
+  gvisor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AGENCUTION_TEST_RUNTIME: runsc
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Install gVisor
+        run: |
+          curl -fsSL https://gvisor.dev/archive.key | sudo gpg --dearmor -o /usr/share/keyrings/gvisor-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/usr/share/keyrings/gvisor-archive-keyring.gpg] https://storage.googleapis.com/gvisor/releases release main" | sudo tee /etc/apt/sources.list.d/gvisor.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y runsc
+          sudo runsc install
+          sudo systemctl restart docker
+      - run: pip install -e ".[dev]"
+      - run: docker pull -q python:3.13.7-slim-bookworm
+      - run: docker run --rm --runtime runsc python:3.13.7-slim-bookworm python -c "print(1)"
+      - run: python -m pytest -q tests/boxes/test_boxes.py tests/boxes/test_hostile.py tests/boxes/test_egress.py tests/gateway/test_gateway.py tests/cases/test_coder.py tests/cases/test_career.py
+
   windows:
     runs-on: windows-2025
     timeout-minutes: 10
@@ -66,4 +91,4 @@ jobs:
         with:
           python-version: "3.13"
       - run: pip install -e ".[dev]"
-      - run: python -m pytest -q tests/turns tests/tools tests/conformance tests/records tests/stores tests/boxes/test_values.py tests/test_packaging.py tests/gateway/test_gateway.py::TestGateway
+      - run: python -m pytest -q tests/turns tests/tools tests/conformance tests/records tests/stores tests/boxes/test_values.py tests/cases/test_delivery_faults.py tests/test_packaging.py tests/gateway/test_gateway.py::TestGateway
