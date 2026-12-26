@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import http.client
 import json
+import socket
 import threading
+import time
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -36,6 +39,104 @@ def event(row):
 
 def cost(store, number=1):
     return store.one("execution", "pay", id=f"E-{number}").cost_usd_micros
+
+
+def connect(door, token, size, path="/v1/chat/completions"):
+    # Sample: Send the headers of one request. The body follows later.
+    link = http.client.HTTPConnection(*door.server.server_address, timeout=20)
+    link.putrequest("POST", path)
+    link.putheader("Authorization", "Bearer " + token)
+    link.putheader("Content-Length", str(size))
+    link.endheaders()
+    return link
+
+
+class TestHostileBox:
+    def test_refused_calls_change_nothing(self, make, gateway, model):
+        # Sample: E-1 has no money for its call and sends it 5 times. The largest number of calls is 3. The store has no new cost at any time. E-2 continues.
+        store = make("sqlite")
+        door = gateway(store, day_usd=0.01, max_calls=3)
+        poor, good = door.grant(box(store), 0.0001), door.grant(box(store, 2), 0.05)
+        seen, real = [], store.write
+        store.write = lambda *items: (seen.append(items), real(*items))[1]
+        texts = []
+        for _ in range(5):
+            with pytest.raises(RefusedError) as error:
+                door.call(poor.token, ASK)
+            texts.append(str(error.value))
+        assert seen == [] and "box cost" in texts[0] and "all its model calls" in texts[-1]
+        assert door.call(good.token, ASK)
+
+    def test_open_requests(self, make, gateway, model):
+        # Sample: E-1 opens 8 requests without a body. Answer 429 to the next one. Close them. Answer 200.
+        store = make("sqlite")
+        door = gateway(store)
+        access = door.grant(box(store), 0.10)
+        links = [connect(door, access.token, 100) for _ in range(8)]
+        end = time.monotonic() + 5
+        while access.open < 8 and time.monotonic() < end:
+            time.sleep(0.02)
+        last = connect(door, access.token, 100)
+        assert last.getresponse().status == 429
+        for link in links:
+            link.close()
+        while access.open and time.monotonic() < end:
+            time.sleep(0.02)
+        link = connect(door, access.token, len(ASK))
+        link.send(ASK)
+        assert link.getresponse().status == 200
+
+    def test_slow_body(self, make, gateway, model, monkeypatch):
+        # Sample: Send 1 byte each 0.2 s. The limit is 1 s for the whole body. Answer 408.
+        monkeypatch.setattr("agencution.gateway.server.BODY_SECONDS", 1.0)
+        store = make("sqlite")
+        door = gateway(store)
+        link = connect(door, door.grant(box(store), 0.10).token, 1000)
+        for _ in range(4):
+            link.send(b"x")
+            time.sleep(0.2)
+        assert link.getresponse().status == 408
+
+    def test_clear_errors(self, make, gateway, model, capfd):
+        # Sample: Send a role that is a list, a size of 5000 digits, a foreign tool choice, and close early. Check clear codes and an empty log.
+        store = make("sqlite")
+        door = gateway(store)
+        token = door.grant(box(store), 0.10).token
+        for body, size, code in (
+            ({"messages": [{"role": ["user"], "content": "x"}]}, None, 400),
+            ({"messages": [{"role": "user", "content": "x"}], "tool_choice": {"type": "web_search"}}, None, 400),
+            ({}, "9" * 5000, 413),
+        ):
+            data = json.dumps(body).encode()
+            link = connect(door, token, size or len(data))
+            link.send(data)
+            assert link.getresponse().status == code
+        connect(door, token, 100).close()
+        time.sleep(0.3)
+        assert capfd.readouterr().err == ""
+
+    def test_damaged_reply(self, make, gateway, model):
+        # Sample: The model server sends no HTTP. Answer 502 and keep the reserved cost.
+        store = make("sqlite")
+        door = gateway(store)
+        access = door.grant(box(store), 0.10)
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            def answer():
+                link, _ = server.accept()
+                link.recv(100_000)
+                link.sendall(b"garbage\r\n\r\n")
+                link.close()
+
+            threading.Thread(target=answer, daemon=True).start()
+            door.route = replace(door.route, url=f"http://127.0.0.1:{server.getsockname()[1]}")
+            with pytest.raises(RefusedError) as error:
+                door.call(access.token, ASK)
+        assert error.value.code == 502 and cost(store) > 0 and access.active == 0
+
+    def test_options_cannot_change_the_limit(self, model):
+        # Sample: The options set max_tokens. Raise ValueError, because the cost limit does not know it.
+        with pytest.raises(ValueError, match="max_tokens"):
+            ModelRoute(model.url, "flash", "sk-x", 0.3, 1.2, None, {"max_tokens": 90000})
 
 
 class TestGateway:
@@ -173,7 +274,7 @@ class TestGatewayBox:
     def test_box_uses_model(self, build, gateway, tmp_path):
         # Sample: Box E-1 asks the gateway and gets "Hello". It cannot reach example.com. After its end the token has no effect.
         c = build()
-        c.runtime = DockerRuntime(c.runtime.namespace, proxy_image=IMAGE)
+        c.runtime = DockerRuntime(c.runtime.namespace, container_runtime=c.runtime.container_runtime, proxy_image=IMAGE)
         (tmp_path / "in").mkdir()
         spec = BoxSpec(image=IMAGE, command=("python", "-c", CODE), model_usd=0.05)
         args = {"tenant": "pay", "kind": "work", "goal": "Ask", "source": tmp_path / "in", "actor": Actor("a"), "spec": spec}

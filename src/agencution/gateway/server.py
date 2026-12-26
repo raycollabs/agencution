@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import json
 import math
 import secrets
@@ -30,6 +31,9 @@ from agencution.stores import (
 BODY_LIMIT = 2_000_000
 REPLY_LIMIT = 20_000_000
 TEMPLATE_TOKENS = 2_000
+BODY_SECONDS = 30.0
+MAX_OPEN = 8
+FIXED = frozenset({"model", "messages", "tools", "tool_choice", "max_tokens", "max_completion_tokens", "n", "stream"})
 FIELDS = frozenset({
     "messages", "tools", "tool_choice", "temperature", "top_p", "max_tokens", "stop", "response_format",
     "model", "stream", "n",
@@ -63,6 +67,8 @@ class ModelRoute:
             raise ValueError("The model server needs https")
         if not self.key.strip() or not self.key.isascii() or not self.key.isprintable():
             raise ValueError("The model key is absent or not valid")
+        if bad := FIXED & set(self.options):
+            raise ValueError("The model options cannot set: " + ", ".join(sorted(bad)))
         prices = (self.input_usd, self.output_usd, self.cached_usd if self.cached_usd is not None else 0)
         if not all(math.isfinite(p) and p >= 0 for p in prices) or not (self.input_usd and self.output_usd):
             raise ValueError("The model needs a price for input and output")
@@ -82,7 +88,16 @@ class Access:
     closed: bool = False
     calls: int = 0
     active: int = 0
+    open: int = 0
     env: dict[str, str] = field(default_factory=dict, repr=False)
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def handle_error(self, *_: Any) -> None:
+        # Sample: A box closes its connection 1000 times. Write nothing to the log of the controller.
+        return
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -133,8 +148,7 @@ class Gateway:
         self.held: dict[str, Access] = {}
         self.lock = threading.Lock()
         self._open = urllib.request.build_opener(_NoRedirect).open
-        self.server = ThreadingHTTPServer((bind, port), self._handler())
-        self.server.daemon_threads = True
+        self.server = _Server((bind, port), self._handler())
         self.host = f"{address}:{self.server.server_address[1]}"
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
@@ -170,7 +184,6 @@ class Gateway:
     def _reserve(self, access: Access, amount: int) -> None:
         # Sample: E-1 used 0.09 of 0.10 USD. The next call can cost 0.02 USD. Refuse it with code 402.
         # Sample: Two controllers write their amounts, then read the sum. The sum shows both amounts.
-        row = access.row
         with access.lock:
             if access.closed:
                 raise RefusedError(401, "The box ended")
@@ -178,19 +191,25 @@ class Gateway:
                 raise RefusedError(402, "The box used all its model calls")
             if access.active >= self.max_active:
                 raise RefusedError(429, "The box has too many calls at the same time")
-            self._cost(access, amount)
-            since = (datetime.now(UTC) - timedelta(days=1)).isoformat()
-            box = self.store.rows("execution", row.tenant, id=row.id)[0].cost_usd_micros
-            for name, used, limit in (
-                ("box", box, access.limit),
-                ("ticket", self.store.cost(row.tenant, workflow_id=row.workflow_id), self.workflow),
-                ("24-hour", self.store.cost(None, since=since), self.day),
-            ):
-                if used > limit:
-                    self._cost(access, -amount)
-                    raise RefusedError(402, f"The {name} cost limit is reached")
             access.calls += 1
+            # Sample: E-1 has no money left and asks again. Refuse it before a write, so that other boxes see no change.
+            if name := self._over(access, amount):
+                raise RefusedError(402, f"The {name} cost limit is reached")
+            self._cost(access, amount)
+            if name := self._over(access, 0):
+                self._cost(access, -amount)
+                raise RefusedError(402, f"The {name} cost limit is reached")
             access.active += 1
+
+    def _over(self, access: Access, amount: int) -> str | None:
+        # Sample: The ticket used 0.49 of 0.50 USD and the call can cost 0.02 USD. Return ticket.
+        row, since = access.row, (datetime.now(UTC) - timedelta(days=1)).isoformat()
+        limits = (
+            ("box", self.store.rows("execution", row.tenant, id=row.id)[0].cost_usd_micros, access.limit),
+            ("ticket", self.store.cost(row.tenant, workflow_id=row.workflow_id), self.workflow),
+            ("24-hour", self.store.cost(None, since=since), self.day),
+        )
+        return next((name for name, used, limit in limits if used + amount > limit), None)
 
     def _settle(self, access: Access, change: int, note: str, sent: bytes, reply: bytes) -> None:
         # Sample: The reserved cost was 5000 and the real cost is 420. Store 420 and one MODEL_CALL event.
@@ -232,12 +251,17 @@ class Gateway:
         for item in messages:
             content = item.get("content") if isinstance(item, dict) else 0
             parts = content if isinstance(content, list) else []
-            if not isinstance(content, str | list | None) or item.get("role") not in ROLES or not all(
+            if not isinstance(content, str | list | None) or not isinstance(item.get("role"), str) or item.get("role") not in ROLES or not all(
                 isinstance(p, dict) and set(p) == {"type", "text"} and p["type"] == "text" for p in parts
             ):
                 raise RefusedError(400, "A message can have text only")
         if not all(isinstance(t, dict) and t.get("type") == "function" for t in tools):
             raise RefusedError(400, "A tool must be a function of the box")
+        choice = body.get("tool_choice", "auto")
+        if choice not in ("auto", "none", "required") and not (
+            isinstance(choice, dict) and choice.get("type") == "function"
+        ):
+            raise RefusedError(400, "The tool choice must be a function of the box")
         limit = body.get("max_tokens", min(4096, self.route.max_output))
         if type(limit) is not int or not 1 <= limit <= self.route.max_output:
             raise RefusedError(400, f"max_tokens must be 1 to {self.route.max_output}")
@@ -294,7 +318,7 @@ class Gateway:
                     change = -amount
                 note = f"The model server answered {error.code}"
                 raise RefusedError(error.code if error.code in (400, 429, 503) else 502, note) from None
-            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError, RecursionError):
                 raise RefusedError(502, "The model server gave no usable reply") from None
         finally:
             self._settle(access, change, note, data, reply)
@@ -318,20 +342,45 @@ class Gateway:
                 self.end_headers()
                 self.wfile.write(data)
 
+            def body(self, size: int) -> bytes:
+                # Sample: Send 1 byte each 10 s. Stop after 30 s for the whole request.
+                end, data = time.monotonic() + BODY_SECONDS, bytearray()
+                while len(data) < size:
+                    left = end - time.monotonic()
+                    if left <= 0:
+                        raise RefusedError(408, "The request is too slow")
+                    self.connection.settimeout(left)
+                    try:
+                        part = self.rfile.read1(size - len(data))
+                    except TimeoutError:
+                        raise RefusedError(408, "The request is too slow") from None
+                    if not part:
+                        raise RefusedError(400, "The request ended too early")
+                    data += part
+                self.connection.settimeout(self.timeout)
+                return bytes(data)
+
             def do_POST(self) -> None:
                 # Sample: Send no token. Answer 401 before the body is read.
+                # Sample: Box E-1 has 8 open requests. Answer 429 to the next one before its body is read.
+                access = None
                 try:
                     token = self.headers.get("Authorization", "").removeprefix("Bearer ")
                     with app.lock:
-                        known = token in app.held
-                    if not known:
+                        found = app.held.get(token)
+                        if found and found.open < MAX_OPEN:
+                            found.open += 1
+                            access = found
+                    if found is None:
                         raise RefusedError(401, "The token is not valid")
+                    if access is None:
+                        raise RefusedError(429, "The box has too many open requests")
                     if self.path != "/v1/chat/completions":
                         raise RefusedError(404, "The path is not known")
                     size = self.headers.get("Content-Length", "")
-                    if not (size.isascii() and size.isdigit()) or not 0 < int(size) <= BODY_LIMIT:
+                    if not (size.isascii() and size.isdigit() and len(size) < 10) or not 0 < int(size) <= BODY_LIMIT:
                         raise RefusedError(413, "The request size is not permitted")
-                    data = app.call(token, self.rfile.read(int(size)))
+                    data = app.call(token, self.body(int(size)))
                     self.reply(200, data)
                 except RefusedError as error:
                     self.reply(error.code, json.dumps({"error": {"message": str(error)}}).encode())
@@ -339,5 +388,9 @@ class Gateway:
                     self.reply(401, b'{"error": {"message": "The box ended"}}')
                 except StoreUnavailableError:
                     self.reply(503, b'{"error": {"message": "The store is not available"}}')
+                finally:
+                    if access is not None:
+                        with app.lock:
+                            access.open -= 1
 
         return Handler
