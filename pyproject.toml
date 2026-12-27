@@ -49,6 +49,7 @@ select = ["E", "F", "W", "I", "B", "UP", "SIM", "N", "S", "RUF"]
 "tests/**" = ["S", "E501", "RUF", "B", "I001", "SIM", "N", "UP"]
 "bench/**" = ["S", "E501", "RUF059", "SIM"]
 "examples/**" = ["S", "E501", "SIM"]
+"scripts/**" = ["S", "E501"]
 "src/agencution/**" = ["E501", "S603", "S608"]
 
 [tool.mypy]

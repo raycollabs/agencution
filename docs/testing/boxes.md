@@ -25,3 +25,18 @@ Each test function has a sample walkthrough comment in its source.
 | `tests/cases/test_coder.py` | TestCoder, TestDeliveries, TestGitHubTickets, TestSettings | The agent with a model server that follows a script, automatic deliveries, and clear errors |
 | `tests/cases/test_delivery_faults.py` | TestMerge, TestQueue, TestChange, TestTicketText, TestServers | Safe merges, tickets that wait and continue, protected test settings, hidden issue text, and GitHub limits. These tests need no Docker |
 | `tests/app/test_app.py` | TestCommandLine, TestMcp | Commands and agent tools |
+
+## Run the CI jobs on your computer
+
+`scripts/ci_local.py` reads `.github/workflows/ci.yml` and runs its jobs on a clean clone of one commit. It needs Docker, Git, `uv` and PyYAML.
+
+```bash
+python scripts/ci_local.py --list
+python scripts/ci_local.py check linux-3 --ref HEAD
+python scripts/ci_local.py
+```
+
+- Each Linux job runs in its own Ubuntu 24.04 container with its own Docker. This container is privileged, so run only commits that you trust.
+- The `windows` job runs directly on Windows. On other systems it counts as a failure.
+- Changes that are not in a commit are not tested.
+- The script replaces the `checkout` and `setup-python` actions. It does not test GitHub permissions or GitHub machines.
