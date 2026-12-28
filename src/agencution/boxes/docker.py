@@ -8,6 +8,7 @@ import tarfile
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
@@ -17,6 +18,8 @@ from agencution.boxes.spec import BoxSpec
 LABEL = "io.agencution.box"
 LOG_LIMIT = 1_000_000
 MAX_DEPTH = 50
+USER, HOLDER = "65534:65534", "65533:65533"
+SCRIPT = 'f=$(mktemp) && cat > "$f" && exec sh "$f" < /dev/null'
 RESERVED = frozenset({
     "CON", "PRN", "AUX", "NUL", *(name + str(n) for name in ("COM", "LPT") for n in range(1, 10)),
 })
@@ -39,6 +42,14 @@ class RunResult:
     exit_code: int | None
     reason: str | None
     log: bytes
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    exit_code: int | None
+    reason: str | None
+    output: bytes
+    truncated: bool = False
 
 
 class DockerRuntime:
@@ -83,15 +94,17 @@ class DockerRuntime:
             "run", "-d", "--pull", "never", "--init", "--name", name,
             "--label", f"{LABEL}={self.namespace}",
             "--network", network, "--read-only", "--cap-drop", "ALL",
-            "--security-opt", "no-new-privileges", "--user", "65534:65534",
+            "--security-opt", "no-new-privileges", "--user", HOLDER if spec.session else USER,
             "--cpus", str(spec.cpus), "--memory", f"{spec.memory_mb}m",
             "--memory-swap", f"{spec.memory_mb}m", "--pids-limit", str(spec.pids),
             "--log-driver", "none",
             "--tmpfs", "/tmp:rw,nosuid,nodev,size=64m,mode=1777",  # noqa: S108
             "--tmpfs", f"/out:rw,nosuid,nodev,noexec,size={spec.output_mb}m,mode=1777",
             "--mount", f"type=bind,source={source},target=/in,readonly",
-            "--workdir", "/tmp", "--entrypoint", "sleep",  # noqa: S108
+            "--workdir", "/work" if spec.work_mb else "/tmp", "--entrypoint", "sleep",  # noqa: S108
         ]
+        if spec.work_mb:
+            args += ["--tmpfs", f"/work:rw,nosuid,nodev,size={spec.work_mb}m,mode=1777"]
         if place:
             args += ["--add-host", f"{name}-proxy:{place}"]
         if self.container_runtime:
@@ -173,6 +186,65 @@ class DockerRuntime:
             reason = "BOX_STOPPED"
         return RunResult(None if reason else process.returncode, reason, bytes(log))
 
+    def command(
+        self, name: str, text: str, seconds: float, over: Callable[[], bool] = lambda: False
+    ) -> CommandResult:
+        # Sample: Run "sleep 60" with a limit of 2 s. Return TIME_LIMIT. The box stays and runs "echo ok".
+        # Sample: Run "yes" for 1 s. Return the first 1000000 bytes and truncated True.
+        process = subprocess.Popen(
+            [self.docker, "exec", "-i", "--user", USER, name, "sh", "-c", SCRIPT],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        )
+        output, cut = bytearray(), threading.Event()
+
+        def send() -> None:
+            assert process.stdin  # noqa: S101
+            with suppress(OSError), process.stdin:
+                process.stdin.write(b'rm -f "$0"; ' + text.encode(errors="replace"))
+
+        def read() -> None:
+            assert process.stdout  # noqa: S101
+            while chunk := process.stdout.read1(65536):  # type: ignore[attr-defined]
+                room = LOG_LIMIT - len(output)
+                output.extend(chunk[:room])
+                if len(chunk) > room:
+                    cut.set()
+
+        workers = [threading.Thread(target=work, daemon=True) for work in (send, read)]
+        for worker in workers:
+            worker.start()
+        end, reason = time.monotonic() + seconds, None
+        while process.poll() is None:
+            if time.monotonic() > end:
+                reason = "TIME_LIMIT"
+            elif over():
+                reason = "STOPPED"
+            if reason:
+                self._end_commands(name, process)
+                break
+            time.sleep(0.02)
+        for worker in workers:
+            worker.join(timeout=5)
+        if (reason or process.returncode) and not self.running(name):
+            reason = "BOX_STOPPED"
+        return CommandResult(None if reason else process.returncode, reason, bytes(output), cut.is_set())
+
+    def _end_commands(self, name: str, process: subprocess.Popen[bytes]) -> None:
+        # Sample: A command made 5 programs. End all 5. The box program has another user and stays.
+        # Sample: The programs do not end in 10 s. Stop the box.
+        try:
+            done = self._call(
+                "exec", "--user", USER, name, "sh", "-c",
+                "kill -9 -1; sleep 0.1; kill -9 -1; exit 0", timeout=20)
+            if done.returncode == 0:
+                process.wait(timeout=10)
+                return
+        except (RuntimeUnavailableError, subprocess.TimeoutExpired):
+            pass
+        self._call("kill", name)
+        process.kill()
+        process.wait(timeout=30)
+
     def running(self, name: str) -> bool:
         # Sample: The box runs. Return True. The box stopped or is gone. Return False.
         done = self._call("inspect", "--type", "container", "-f", "{{.State.Running}}", name)
@@ -186,7 +258,7 @@ class DockerRuntime:
             raise BoxGoneError(name)
         limit = spec.output_mb * 1024 * 1024
         process = subprocess.Popen(
-            [self.docker, "exec", name, "tar", "-C", "/out", "-cf", "-", "."],
+            [self.docker, "exec", "--user", USER, name, "tar", "-C", "/out", "-cf", "-", "."],
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         )
         timer = threading.Timer(120, process.kill)

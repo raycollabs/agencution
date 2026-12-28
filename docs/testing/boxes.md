@@ -9,6 +9,7 @@ Each test function has a sample walkthrough comment in its source.
 | `tests/records/test_schema.py` | TestSchema, TestRules, TestSharedAccessPostgres, TestSharedAccessSqlite, TestDeletedForm, TestEraserPostgres | Equal schemas, fixed content, roles and tenants |
 | `tests/stores/test_stores.py` | TestStoreContract, TestFilesystem, TestStopDuringCommit, TestSqlite, TestPostgres, TestStoreCopy, TestReadOnly | Equal results, whole commits and safe copies |
 | `tests/boxes/test_boxes.py` | TestLifecycle, TestSubmit, TestIsolation, TestApproval, TestContinuation, TestExtend | One box from request to destruction |
+| `tests/boxes/test_session.py` | TestSession, TestSessionValues | Many commands in one box, limits, one owner, a record without secrets, and safe ends |
 | `tests/boxes/test_hostile.py` | TestHostileOutput, TestInputMode | Damaged output and private input files |
 | `tests/boxes/test_recovery.py` | TestCleanup, TestRequestAtOnce, TestContainerRuntime, TestOldFolders, TestFailedStart, TestFreeSlot | Safe cleanup, kept output, and one box for one request key |
 | `tests/boxes/test_two_hosts.py` | TestTwoHosts, TestOneHost | Boxes of a live host that another host does not end, and one set of findings after a retry |

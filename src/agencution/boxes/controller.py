@@ -23,8 +23,9 @@ from agencution.boxes.docker import (
     OutputRefusedError,
     RuntimeUnavailableError,
 )
+from agencution.boxes.session import Session
 from agencution.boxes.spec import BoxSpec, folder_digest
-from agencution.boxes.submit import SECRETS, ManifestError, submit
+from agencution.boxes.submit import ManifestError, redact, submit
 from agencution.contracts.digest import canonical_digest
 from agencution.gateway import Gateway
 from agencution.records import DELETED, Execution, ExecutionEvent, OutboxItem, Review
@@ -69,6 +70,7 @@ class Policy:
     auto_accept_kinds: frozenset[str] = frozenset()
     max_seconds: int = 3600
     hold_seconds: int = 86_400
+    max_commands: int = 1000
 
 
 def move(source: Path, target: Path) -> None:
@@ -108,6 +110,16 @@ class Controller:
         # Sample: Box E-1 of oil and box E-1 of gas have separate folders.
         text = canonical_digest([tenant, execution_id])
         return self.staging / text[:32]
+
+    def _ready(self, row: Execution, session: bool) -> bool:
+        # Sample: E-1 is a session box. A worker asks for a command box. Return False.
+        try:
+            text = (self._folder(row.tenant, row.id) / "spec.json").read_text(encoding="utf-8")
+            return bool(json.loads(text).get("session", False)) == session
+        except OSError:
+            return False
+        except ValueError:
+            return not session
 
     def _event(
         self, tenant: str, execution_id: str, event_type: str, state: str | None, actor: str,
@@ -263,10 +275,17 @@ class Controller:
     def stop(self, tenant: str, execution_id: str, actor: Actor, note: str) -> None:
         # Sample: Priya stops E-1 or discards its HOLD. Check CANCELLED and one event with the reason.
         self._operator(actor, note)
-        row = self.get(tenant, execution_id)
-        if row.state in (*ENDED, "SUBMITTED"):
-            raise StoreConflictError("The box already ended")
-        self.store.write(*self._move(row, "CANCELLED", actor.id, "STOPPED_BY_PERSON", note))
+        for left in (4, 3, 2, 1, 0):
+            row = self.get(tenant, execution_id)
+            if row.state in (*ENDED, "SUBMITTED"):
+                raise StoreConflictError("The box already ended")
+            try:
+                self.store.write(*self._move(row, "CANCELLED", actor.id, "STOPPED_BY_PERSON", note))
+                break
+            except StoreConflictError:
+                # Sample: A command of the box writes an event at the same moment. Read again. Stop the box.
+                if not left:
+                    raise
         if (tenant, execution_id) not in self.mine:
             self._clean(row)
 
@@ -376,17 +395,17 @@ class Controller:
             shutil.rmtree(self._folder(row.tenant, row.id), ignore_errors=True)
 
     def claim(
-        self, tenant: str | None = None, execution_id: str | None = None
+        self, tenant: str | None = None, execution_id: str | None = None, *, session: bool = False
     ) -> Execution | None:
         # Sample: Two controllers claim E-1. One gets it. The other one gets None.
         for owner in [tenant] if tenant else self.store.tenants():
             only: dict[str, Any] = {"id": execution_id} if execution_id else {}
             rows = self.store.rows("execution", owner, state="APPROVED", limit=50, **only)
-            ready = [row for row in rows if (self._folder(owner, row.id) / "spec.json").is_file()]
+            ready = [row for row in rows if self._ready(row, session)]
             if not ready and len(rows) == 50:
                 # Sample: Another host holds the input of the 50 oldest boxes. Find box 51 with its input here.
                 rows = self.store.rows("execution", owner, state="APPROVED", limit=ROWS)
-                ready = [row for row in rows if (self._folder(owner, row.id) / "spec.json").is_file()]
+                ready = [row for row in rows if self._ready(row, session)]
             for row in ready:
                 changes = {
                     "owner": self.name, "generation": row.generation + 1,
@@ -425,10 +444,38 @@ class Controller:
                     stop.set()
                     return
 
-    def execute(self, row: Execution) -> str:
+    def keep_lease(
+        self, row: Execution, code: str | None = None, note: str | None = None,
+        args_digest: str | None = None, output_digest: str | None = None,
+    ) -> None:
+        # Sample: Controller 2 took E-1. Controller 1 sends a command. Raise StoreConflictError before the command.
+        # Sample: The gateway writes event 7 at the same moment. Read again. Write the COMMAND event as event 8.
+        for left in (4, 3, 2, 1, 0):
+            work: list[Operation] = [Update(
+                "execution", (row.tenant, row.id), {"lease_until": _later(self.lease_seconds)},
+                {"state": "RUNNING", "generation": row.generation},
+            )]
+            if code:
+                work.append(self._event(row.tenant, row.id, "COMMAND", None, self.name, code, note,
+                                        output_digest, args_digest))
+            try:
+                return self.store.write(*work)
+            except StoreConflictError:
+                now = self.get(row.tenant, row.id)
+                if not left or (now.state, now.generation) != ("RUNNING", row.generation):
+                    raise
+
+    def open(self, row: Execution) -> Session:
+        # Sample: E-1 is an approved session box. Open it. Send two commands. Close it. Check DESTROYED.
+        held = self.claim(row.tenant, row.id, session=True)
+        if held is None:
+            raise StoreConflictError("This is not an approved session box of this controller")
+        return Session(self, held)
+
+    def execute(self, row: Execution, session: Session | None = None) -> str:
         # Sample: Run E-1, submit its findings, and destroy the box. Return DESTROYED.
         try:
-            return self._execute(row)
+            return self._execute(row, session)
         except StoreConflictError:
             state = self.get(row.tenant, row.id).state
             if state in ENDED:
@@ -445,7 +492,7 @@ class Controller:
         finally:
             self.mine.discard((row.tenant, row.id))
 
-    def _execute(self, row: Execution) -> str:
+    def _execute(self, row: Execution, session: Session | None) -> str:
         folder = self._folder(row.tenant, row.id)
         name = self.runtime.name(row.tenant, row.id)
         raw = json.loads((folder / "spec.json").read_text(encoding="utf-8"))
@@ -469,17 +516,18 @@ class Controller:
                     self.runtime.start(row.tenant, row.id, spec, folder / "in")
             except (RuntimeUnavailableError, ValueError) as error:
                 return self._fail(row, "START_FAILED", str(error))
-            result = self.runtime.run(name, spec, stop, lambda: more[0])
+            work = session.serve if session else self.runtime.run
+            result = work(name, spec, stop, lambda: more[0])
             if access and self.gateway:
                 self.gateway.end(access)
-            log = result.log.decode(errors="replace")
-            for pattern in SECRETS:
-                log = pattern.sub(b"[REDACTED]", log.encode()).decode(errors="replace")
+            log = redact(result.log.decode(errors="replace"))
             if result.reason or result.exit_code:
                 return self._fail(row, result.reason or f"EXIT_{result.exit_code}", log)
             shutil.rmtree(folder / "part", ignore_errors=True)
             try:
                 self.runtime.collect(name, spec, folder / "part")
+                if session:
+                    session.keep(folder / "part")
             except (BoxGoneError, OutputRefusedError) as error:
                 return self._fail(row, "OUTPUT_REFUSED", str(error))
             move(folder / "part", folder / "out")

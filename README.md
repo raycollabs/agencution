@@ -57,6 +57,7 @@ The controller checks this file and adds the records in one transaction. The box
 - [Automatic delivery with a model](docs/delivery.md)
 - [Records and shared table access](docs/records.md)
 - [Box safety and its limits](docs/sandbox.md)
+- [Session boxes for many commands](docs/sessions.md)
 - [Turn and tool contracts](docs/design.md)
 - [Tests](docs/testing/boxes.md)
 - [Benchmark](docs/benchmark.md)

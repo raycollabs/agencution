@@ -24,14 +24,18 @@ class BoxSpec:
     allow_hosts: tuple[str, ...] = ()
     env: dict[str, str] = field(default_factory=dict)
     model_usd: float = 0
+    session: bool = False
+    work_mb: int = 0
 
     def __post_init__(self) -> None:
         # Sample: Set seconds 0, cpus infinity, host "*" or port 0. Raise ValueError.
         limits = (self.seconds, self.cpus, self.memory_mb, self.pids, self.output_mb)
-        if not IMAGE.fullmatch(self.image) or not self.command or not all(
+        if not IMAGE.fullmatch(self.image) or bool(self.command) == self.session or not all(
             math.isfinite(limit) and limit > 0 for limit in limits
         ):
             raise ValueError("The box spec has an invalid image, command or limit")
+        if not math.isfinite(self.work_mb) or self.work_mb < 0:
+            raise ValueError("The size of the work folder is not valid")
         if not math.isfinite(self.model_usd) or self.model_usd < 0:
             raise ValueError("The model cost limit is not valid")
         if any(
@@ -42,10 +46,11 @@ class BoxSpec:
 
     @property
     def digest(self) -> str:
-        # Sample: A box of an older version has no model limit. A limit of 0 gives the same digest as before.
+        # Sample: A box of an older version has no model limit and no session. Return the same digest as before.
         held = asdict(self)
-        if not self.model_usd:
-            del held["model_usd"]
+        for name in ("model_usd", "session", "work_mb"):
+            if not held[name]:
+                del held[name]
         return canonical_digest(held)
 
 

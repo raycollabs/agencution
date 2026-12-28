@@ -90,6 +90,19 @@ class TestDashboard:
         event = c.store.rows("execution_event", "oil")[-1]
         assert (event.state, event.actor, event.note) == ("CANCELLED", "priya", "Wrong input")
 
+    def test_command_count(self, world, tmp_path):
+        # Sample: A session box ran 1 command. Its page shows "Commands: 1", EXIT_0 and the last state FAILED.
+        c, _, _, client = world
+        spec = BoxSpec(image="python:3.13.7-slim-bookworm", command=(), session=True)
+        row = c.request(tenant="oil", kind="work", goal="Check rules", source=tmp_path / "in",
+                        actor=Actor("agent-7"), spec=spec)
+        box = c.open(row)
+        box.command("true")
+        box.abort()
+        priya = client("priya")
+        assert priya.get(f"/box?tenant=oil&id={row.id}") == 200
+        assert all(text in priya.page for text in ("Commands: 1", "EXIT_0", "SESSION_ABORTED"))
+
     def test_approve_run_and_review(self, world):
         # Sample: Priya approves E-1. It runs. She accepts one finding. The restricted text stays hidden.
         c, row, _, client = world

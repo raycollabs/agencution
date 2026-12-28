@@ -64,6 +64,13 @@ class ManifestError(ValueError):
     pass
 
 
+def redact(text: str) -> str:
+    # Sample: Read "password=hunter2hunter2 ok". Return "[REDACTED] ok".
+    for pattern in SECRETS:
+        text = pattern.sub(b"[REDACTED]", text.encode(errors="replace")).decode(errors="replace")
+    return text
+
+
 def _need(test: bool, text: str) -> None:
     if not test:
         raise ManifestError(text)

@@ -160,6 +160,10 @@ class Dashboard:
             f"<p>{escape(row.goal)}</p><p>Request digest: {digest}</p>"
             f"<p>Model: {escape(row.model_version or 'None')}. Cost: {row.cost_usd_micros / 1_000_000:.6f} USD</p>"
         ]
+        sent = len(self.store.rows(
+            "execution_event", tenant, execution_id=item, event_type="COMMAND", limit=100_000))
+        if sent:
+            page.append(f"<p>Commands: {sent}</p>")
         operator = "operator" in session.user.roles
         if operator and row.state == "REQUESTED":
             page.append(self._form(session, tenant, item, "approve", digest))
@@ -214,7 +218,7 @@ class Dashboard:
             f"<tr><td>{e.seq}<td>{escape(e.created_at[:19])}<td>{escape(e.state or '')}"
             f"<td>{escape(e.actor)}<td>{escape(e.reason_code or '')}<td><pre>"
             f"{'Hidden note' if e.note and hidden(e.state) else escape(e.note or '')}</pre>"
-            for e in self.store.rows("execution_event", tenant, execution_id=item)
+            for e in reversed(self.store.rows("execution_event", tenant, execution_id=item, newest=True))
         ]
         return "".join([*page, "</table>"])
 
