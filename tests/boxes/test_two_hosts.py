@@ -49,12 +49,14 @@ class TestTwoHosts:
         correct(one, row)
         assert one.recover() == {row.id: "DESTROYED"} and count(one, "finding") == 1
 
-    def test_hold_expires_on_another_host(self, hosts, tmp_path):
-        # Sample: The hold time is 0 s. Host 2 cleans. Check LOST and HOLD_HOST_LOST.
+    def test_hold_expires_on_another_host(self, hosts, tmp_path, monkeypatch):
+        # Sample: The hold time is 0 s. Host 2 cleans. Check HOLD. Set the extra time of 600 s to 0. Clean again. Check LOST and HOLD_HOST_LOST.
         one, two = hosts(BAD, hold=0)
         row = ask(one, tmp_path)
         one.run_all()
         time.sleep(0.5)
+        assert two.recover() == {row.id: "HOLD"}
+        monkeypatch.setattr("agencution.boxes.controller.HOST_SECONDS", 0)
         assert two.recover() == {row.id: "LOST"}
         assert two.get("pay", row.id).reason_code == "HOLD_HOST_LOST"
 
@@ -99,8 +101,36 @@ class TestTwoHosts:
                 two._recover(old)
         assert two.get("pay", row.id).state == "RUNNING"
 
+    def test_renewed_lease_stops_the_end_of_a_hold(self, hosts, tmp_path):
+        # Sample: The hold time of E-1 ended. Read E-1. Renew its lease. Write FAILED with the old read. Check a conflict and HOLD.
+        one, _ = hosts(BAD, hold=0)
+        row = ask(one, tmp_path)
+        one.run_all()
+        old = one.get("pay", row.id)
+        with one._leased(old), pytest.raises(StoreConflictError):
+            one._recover(old)
+        assert one.get("pay", row.id).state == "HOLD"
+        time.sleep(0.5)
+        assert one.recover() == {row.id: "FAILED"}
+
+    def test_lost_during_the_file_copy(self, hosts, tmp_path, monkeypatch):
+        # Sample: Host 1 copies the files of E-1 in SUBMITTING. Host 2 marks E-1 LOST and runs the retry. Host 1 submits. Check LOST and one finding.
+        one, two = hosts(GOOD, lease=30)
+        row, real = ask(one, tmp_path), one.artifacts.put
+
+        def put(*args):
+            monkeypatch.setattr(one.artifacts, "put", real)
+            now = two.get("pay", row.id)
+            assert now.state == "SUBMITTING" and two._recover(now) == "LOST"
+            assert two.run(two.retry("pay", row.id, tmp_path / "in", SPEC)) == "DESTROYED"
+            return real(*args)
+
+        monkeypatch.setattr(one.artifacts, "put", put)
+        assert one.run_all() == {row.id: "LOST"}
+        assert (count(one, "finding"), count(one, "submission")) == (1, 1)
+
     def test_late_host_adds_no_finding(self, hosts, tmp_path):
-        # Sample: Host 2 marks E-1 LOST and runs the retry. Host 1 then submits. Check LOST and one finding. Retry again. Check the same box.
+        # Sample: Host 2 marks E-1 LOST and runs the retry. Host 1 then ends its command. Check LOST and one finding. Retry again. Check the same box.
         one, two = hosts(GOOD, lease=0.1)
         row = ask(one, tmp_path)
         held = one.claim()

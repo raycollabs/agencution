@@ -40,6 +40,7 @@ from agencution.stores.base import Operation
 
 ROWS = 100_000
 OLD_SECONDS = 86_400
+HOST_SECONDS = 600
 STAGED = re.compile(r"[0-9a-f]{32}(\.[0-9a-f]{8})?|delivery-.+")
 ENDED = ("DESTROYED", "FAILED", "CANCELLED", "LOST")
 WAITING = ("REQUESTED", "APPROVED")
@@ -632,7 +633,7 @@ class Controller:
 
     def _recover(self, row: Execution) -> str:
         # Sample: E-1 is SUBMITTED. Destroy it. E-2 is RUNNING with full output. Submit it. E-3 has no output. Mark it LOST.
-        # Sample: E-4 is on HOLD and its output is on host 1. Host 2 leaves it. After the hold time, host 2 marks it LOST.
+        # Sample: E-4 is on HOLD and its output is on host 1. Host 2 leaves it. The hold time ends at 10:00. Host 1 can mark it FAILED from 10:00. Host 2 marks it LOST at 10:10.
         # Sample: Host 1 renews the lease of E-5 after this read. The change to LOST conflicts.
         held = (self._folder(row.tenant, row.id) / "out").is_dir()
         if row.state == "SUBMITTED":
@@ -643,7 +644,8 @@ class Controller:
         events = self.store.rows(
             "execution_event", row.tenant, execution_id=row.id, state="HOLD", limit=1
         )
-        expired = bool(events) and _later(-self.policy.hold_seconds) > events[0].created_at
+        limit = self.policy.hold_seconds + (0 if held else HOST_SECONDS)
+        expired = bool(events) and _later(-limit) > events[0].created_at
         if held and not expired:
             return self.finish(row)
         if row.state == "HOLD" and not expired:
