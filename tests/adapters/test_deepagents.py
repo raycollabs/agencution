@@ -61,6 +61,30 @@ def record(c, row):
     return c.artifacts.get("oil", held.digest).decode()
 
 
+def scripted(steps, seen):
+    # Sample: Pass one execute step. The first reply calls execute. The second reply is "Done". Keep each last message.
+    from langchain_core.language_models import BaseChatModel
+    from langchain_core.messages import AIMessage
+    from langchain_core.outputs import ChatGeneration, ChatResult
+
+    class Scripted(BaseChatModel):
+        @property
+        def _llm_type(self):
+            return "scripted"
+
+        def bind_tools(self, tools, **_):
+            return self
+
+        def _generate(self, messages, stop=None, run_manager=None, **_):
+            seen.append(str(messages[-1].content))
+            n = len(seen) - 1
+            calls = [{"name": steps[n][0], "args": steps[n][1], "id": f"c{n}"}] if n < len(steps) else []
+            return ChatResult(generations=[ChatGeneration(message=AIMessage(
+                content="" if calls else "Done", tool_calls=calls))])
+
+    return Scripted()
+
+
 class TestDeepAgents:
     def test_file_tools(self, start):
         # Sample: Write, read, edit, list and search /work/app/ledger.py. Each tool gives the expected result.
@@ -147,44 +171,37 @@ class TestDeepAgents:
         assert KEY not in text and "[REDACTED]" in text and "upload /work/a.txt" in text
         assert not any(base64.b64encode((" " * n + KEY).encode())[4:-4].decode() in text for n in range(3))
 
+    def test_large_result_is_kept(self, start):
+        # Sample: A command prints 120000 characters. Store them in /tmp/agent. The agent finds the last line there.
+        _, _, box = start()
+        from deepagents import create_deep_agent
+
+        seen = []
+        create_deep_agent(model=scripted([
+            ("execute", {"command": "seq 100000 120000; echo last-line-7"}),
+            ("grep", {"pattern": "last-line-7", "path": "/tmp/agent/large_tool_results"}),  # noqa: S108
+        ], seen), backend=box.backend()).invoke({"messages": [{"role": "user", "content": "Read the log"}]})
+        assert "/tmp/agent/large_tool_results" in seen[1] and len(seen[1]) < 20_000  # noqa: S108
+        assert "large_tool_results/" in seen[2]
+
     def test_agent_corrects_defect(self, build, source):
         # Sample: The scripted model copies the project, removes the second refund row and runs the tests. ledger.py is stored.
         pytest.importorskip("deepagents")
-        from langchain_core.language_models import BaseChatModel
-        from langchain_core.messages import AIMessage
-        from langchain_core.outputs import ChatGeneration, ChatResult
-
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "examples"))
         try:
             from deep_agent import correct
         finally:
             sys.path.pop(0)
         double = "    entries.append((order, -amount))\n"
-        steps = [
+        seen = []
+        model = scripted([
             ("execute", {"command": "cp /in/* /work/ && python check.py"}),
             ("read_file", {"file_path": "/work/ledger.py"}),
             ("edit_file", {"file_path": "/work/ledger.py", "old_string": double * 2, "new_string": double}),
             ("execute", {"command": "python check.py && cp ledger.py /out/"}),
-        ]
-        seen = []
-
-        class Scripted(BaseChatModel):
-            @property
-            def _llm_type(self):
-                return "scripted"
-
-            def bind_tools(self, tools, **_):
-                return self
-
-            def _generate(self, messages, stop=None, run_manager=None, **_):
-                seen.append(str(messages[-1].content))
-                n = len(seen) - 1
-                calls = [{"name": steps[n][0], "args": steps[n][1], "id": f"c{n}"}] if n < len(steps) else []
-                return ChatResult(generations=[ChatGeneration(message=AIMessage(
-                    content="" if calls else "Done", tool_calls=calls))])
-
+        ], seen)
         c = build()
-        item, state = correct(c, source, "The refund posts two times", Scripted())
+        item, state = correct(c, source, "The refund posts two times", model)
         assert state == "DESTROYED", c.get("demo", item).reason_code
         assert "AssertionError" in seen[1] and "tests pass" in seen[4]
         held = next(a for a in c.store.rows("artifact", "demo") if a.path == "ledger.py")

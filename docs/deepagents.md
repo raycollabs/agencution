@@ -8,7 +8,7 @@ pip install "agencution[deepagents]"
 
 ```python
 with AgencutionSandbox(controller.open(row)) as box:
-    agent = create_deep_agent(model=model, backend=box)
+    agent = create_deep_agent(model=model, backend=box.backend())
     agent.invoke({"messages": [{"role": "user", "content": "Correct the refund defect"}]})
 ```
 
@@ -19,6 +19,7 @@ with AgencutionSandbox(controller.open(row)) as box:
 - The agent and its model key stay on your computer. Only commands and files enter the box.
 - The box has no network, no key and a read-only copy of the project in `/in`. The agent works in `/work` and puts results in `/out`.
 - At the end of the block, the controller checks `/out`, stores the files and findings, and destroys the box. If the agent raises an error, nothing is submitted.
+- `box.backend()` puts large tool results in `/tmp/agent` in the box. If you give `box` itself to the agent, these results stay in the model context and each later call costs more.
 
 ## Findings
 

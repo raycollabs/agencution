@@ -8,6 +8,7 @@ from collections.abc import Callable
 from pathlib import PurePosixPath
 from typing import Any
 
+from deepagents.backends import CompositeBackend
 from deepagents.backends.protocol import ExecuteResponse, FileDownloadResponse, FileUploadResponse
 from deepagents.backends.sandbox import BaseSandbox
 
@@ -39,6 +40,10 @@ class AgencutionSandbox(BaseSandbox):
     @property
     def id(self) -> str:
         return self._session.id
+
+    def backend(self, folder: str = "/tmp/agent") -> CompositeBackend:  # noqa: S108
+        # Sample: A tool result has 120000 characters. Deep Agents stores it in /tmp/agent/large_tool_results in the box.
+        return CompositeBackend(default=self, routes={}, artifacts_root=folder)
 
     def execute(self, command: str, *, timeout: int | None = None) -> ExecuteResponse:
         # Sample: Run "sleep 60" with timeout 2. Return exit code 124 and a clear text. Run "echo ok". Return 0.

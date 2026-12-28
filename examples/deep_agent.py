@@ -23,7 +23,7 @@ def correct(controller: Controller, project: Path, task: str, model: Any) -> tup
                              actor=Actor("deep-agent"))
     box = AgencutionSandbox(controller.open(row))
     with box:
-        agent = create_deep_agent(model=model, backend=box, system_prompt=PROMPT)
+        agent = create_deep_agent(model=model, backend=box.backend(), system_prompt=PROMPT)
         agent.invoke({"messages": [{"role": "user", "content": task}]})
     return row.id, controller.get("demo", row.id).state
 
