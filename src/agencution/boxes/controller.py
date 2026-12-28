@@ -634,6 +634,7 @@ class Controller:
     def _recover(self, row: Execution) -> str:
         # Sample: E-1 is SUBMITTED. Destroy it. E-2 is RUNNING with full output. Submit it. E-3 has no output. Mark it LOST.
         # Sample: E-4 is on HOLD and its output is on host 1. Host 2 leaves it. The hold time ends at 10:00. Host 1 can mark it FAILED from 10:00. Host 2 marks it LOST at 10:10.
+        # Sample: E-6 is on HOLD without output. The store permits one host only. Mark it LOST at once.
         # Sample: Host 1 renews the lease of E-5 after this read. The change to LOST conflicts.
         held = (self._folder(row.tenant, row.id) / "out").is_dir()
         if row.state == "SUBMITTED":
@@ -648,10 +649,11 @@ class Controller:
         expired = bool(events) and _later(-limit) > events[0].created_at
         if held and not expired:
             return self.finish(row)
-        if row.state == "HOLD" and not expired:
+        away = row.state == "HOLD" and self.store.capabilities.multi_controller
+        if away and not expired:
             return "HOLD"
         state, reason = ("FAILED", "HOLD_EXPIRED") if held else (
-            "LOST", "HOLD_HOST_LOST" if row.state == "HOLD" else "CONTROLLER_LOST")
+            "LOST", "HOLD_HOST_LOST" if away else "CONTROLLER_LOST")
         self.store.write(*self._move(row, state, self.name, reason, lease=row.lease_until))
         self._clean(row)
         return state

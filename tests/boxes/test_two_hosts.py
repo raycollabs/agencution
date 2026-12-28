@@ -1,4 +1,5 @@
 import json
+import shutil
 import threading
 import time
 
@@ -161,6 +162,20 @@ class TestOneHost:
         store = FilesystemStore(folder)
         assert store.one("execution", "pay", id=row.id).state == "LOST"
         store.close()
+
+    @pytest.mark.parametrize("kind", ["sqlite", "filesystem"])
+    def test_hold_without_output_is_lost_at_once(self, build, make, tmp_path, kind):
+        # Sample: E-1 is on HOLD in a store for one host. Remove its output. Clean. Check LOST and CONTROLLER_LOST. Retry with good output. Check DESTROYED.
+        c = build(make(kind), lease_seconds=0.1)
+        c.runtime = Fake(BAD)
+        row = ask(c, tmp_path)
+        assert c.run_all() == {row.id: "HOLD"}
+        shutil.rmtree(c._folder("pay", row.id))
+        time.sleep(0.2)
+        assert c.recover() == {row.id: "LOST"}
+        assert c.get("pay", row.id).reason_code == "CONTROLLER_LOST"
+        c.runtime = Fake(GOOD)
+        assert c.run(c.retry("pay", row.id, tmp_path / "in", SPEC)) == "DESTROYED"
 
     @pytest.mark.parametrize("kind", ["sqlite", "filesystem"])
     def test_repeated_hold_can_try_again(self, build, make, tmp_path, kind):
