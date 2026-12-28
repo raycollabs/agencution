@@ -35,6 +35,7 @@ The box is approved first, as for a normal box. At the end of the block, the con
 - A command starts in `/work` if `work_mb` is set, and in `/tmp` if not. `/work` uses the memory limit of the box.
 - Files stay between commands. Variables and the current folder do not.
 - The image needs `sh`, `mktemp`, `cat`, `sleep` and `tar`.
+- `label` replaces the command text and the output in the record. The adapter uses it for file parts.
 - A worker does not take a session box. Only `controller.open` starts it.
 
 ## Record

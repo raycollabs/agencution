@@ -58,6 +58,7 @@ The controller checks this file and adds the records in one transaction. The box
 - [Records and shared table access](docs/records.md)
 - [Box safety and its limits](docs/sandbox.md)
 - [Session boxes for many commands](docs/sessions.md)
+- [Deep Agents in a box](docs/deepagents.md)
 - [Turn and tool contracts](docs/design.md)
 - [Tests](docs/testing/boxes.md)
 - [Benchmark](docs/benchmark.md)

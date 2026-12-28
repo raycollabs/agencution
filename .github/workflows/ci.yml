@@ -80,6 +80,25 @@ jobs:
       - run: docker run --rm --runtime runsc python:3.13.7-slim-bookworm python -c "print(1)"
       - run: python -m pytest -q tests/boxes/test_boxes.py tests/boxes/test_session.py tests/boxes/test_hostile.py tests/boxes/test_egress.py tests/gateway/test_gateway.py tests/cases/test_coder.py tests/cases/test_career.py
 
+  deepagents:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        version: ["0.7.38", "0.7.58"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install -e ".[dev,deepagents]" "deepagents==${{ matrix.version }}"
+      - run: python -c "import agencution.adapters.deepagents"
+      - run: docker pull -q python:3.13.7-slim-bookworm
+      - run: python -m pytest -q tests/adapters
+
   windows:
     runs-on: windows-2025
     timeout-minutes: 10

@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
 import queue
+import re
 import threading
 import time
 from collections.abc import Callable
@@ -25,6 +27,18 @@ TRANSCRIPT = "session.jsonl"
 COMMAND_BYTES = 1_000_000
 KEPT_TEXT = 10_000
 KEPT_OUTPUT = 1_000
+ENCODED = re.compile(r"[A-Za-z0-9+/]{16,}={0,2}")
+
+
+def hide(text: str) -> str:
+    # Sample: Read a base64 text of "password=hunter2hunter2". Return "[REDACTED]". Keep other base64 texts.
+    def check(match: re.Match[str]) -> str:
+        found = match[0].rstrip("=")
+        raw = base64.b64decode(found[: len(found) // 4 * 4] + ("" if len(found) % 4 < 2 else
+                               found[len(found) // 4 * 4:] + "=" * (-len(found) % 4)))
+        return "[REDACTED]" if any(p.search(raw) for p in SECRETS) else match[0]
+
+    return redact(ENCODED.sub(check, text))
 
 
 class SessionEndedError(RuntimeError):
@@ -40,6 +54,7 @@ class _Ask:
     text: str
     seconds: float
     reply: Future[CommandResult]
+    label: str | None = None
 
 
 class Session:
@@ -67,14 +82,15 @@ class Session:
         else:
             self.abort()
 
-    def command(self, text: str, seconds: float = 60) -> CommandResult:
+    def command(self, text: str, seconds: float = 60, label: str | None = None) -> CommandResult:
         # Sample: Send "echo ok". Return exit code 0 and b"ok\n". Send it after close. Raise SessionEndedError.
+        # Sample: Send a file part with the label "upload a.py". Store the label, not the text and the output.
         size = len(text.encode(errors="surrogatepass"))
         if not text.strip() or "\0" in text or size > COMMAND_BYTES:
             raise CommandRefusedError("A command must have 1 to 1000000 bytes and no zero byte")
         if not math.isfinite(seconds) or seconds <= 0:
             raise CommandRefusedError("The time limit is not valid")
-        ask = _Ask(text, seconds, Future())
+        ask = _Ask(text, seconds, Future(), label)
         self._send(ask)
         return ask.reply.result()
 
@@ -153,10 +169,12 @@ class Session:
         begin = time.monotonic()
         result = owner.runtime.command(name, ask.text, ask.seconds, over)
         took = round(time.monotonic() - begin, 3)
-        text = redact(ask.text)
-        output = redact(result.output.decode(errors="replace"))
+        text = hide(ask.text)
+        output = hide(result.output.decode(errors="replace"))
         code = result.reason or f"EXIT_{result.exit_code}"
         digests = [hashlib.sha256(t.encode(errors="replace")).hexdigest() for t in (text, output)]
+        if ask.label is not None:
+            text, output = hide(ask.label), ""
         line = {
             "number": len(self._lines) + 1, "command": text[:KEPT_TEXT], "result": code,
             "seconds": took, "output_end": output[-KEPT_OUTPUT:],
