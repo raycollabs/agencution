@@ -10,6 +10,7 @@
 - No network by default. With `allow_hosts`, one proxy permits only the listed `name:port` values.
 - The proxy refuses private addresses, unless the operator lists the host in `private_hosts`.
 - Damaged output puts the box on HOLD or ends it. It does not stop the other boxes.
+- The output of a HOLD box stays on its host. Another host leaves the box alone for 24 hours. Then it marks the box `LOST` with the reason `HOLD_HOST_LOST`.
 - No Docker socket, no store password and no model key in the box.
 - With `model_usd`, the box reaches one model through the gateway, up to its cost limit. See [delivery](delivery.md).
 - A secret check of all output. A match puts the box on HOLD.

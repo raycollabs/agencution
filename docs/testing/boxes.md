@@ -11,6 +11,7 @@ Each test function has a sample walkthrough comment in its source.
 | `tests/boxes/test_boxes.py` | TestLifecycle, TestSubmit, TestIsolation, TestApproval, TestContinuation, TestExtend | One box from request to destruction |
 | `tests/boxes/test_hostile.py` | TestHostileOutput, TestInputMode | Damaged output and private input files |
 | `tests/boxes/test_recovery.py` | TestCleanup, TestRequestAtOnce, TestContainerRuntime, TestOldFolders, TestFailedStart, TestFreeSlot | Safe cleanup, kept output, and one box for one request key |
+| `tests/boxes/test_two_hosts.py` | TestTwoHosts, TestOneHost | Boxes of a live host that another host does not end, and one set of findings after a retry |
 | `tests/boxes/test_delete.py` | TestDelete, TestSameFileAtOnce, TestRewrittenFiles | Deleted texts and files, kept digests, and a stop during the deletion |
 | `tests/boxes/test_many.py` | TestMany | 200 requests at the same time and a limit of 8 boxes |
 | `tests/boxes/test_faults.py` | TestHostileArchive, TestHostileManifest, TestSecretTime, TestController | Hostile archives, slow patterns, large manifests, and one bad box that does not stop the others |

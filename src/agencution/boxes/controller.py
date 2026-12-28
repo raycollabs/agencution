@@ -7,8 +7,9 @@ import secrets
 import shutil
 import threading
 import time
+from collections.abc import Iterator
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -123,16 +124,19 @@ class Controller:
 
     def _move(
         self, row: Execution, state: str, actor: str, reason: str | None = None,
-        note: str | None = None, output_digest: str | None = None, **changes: Any,
+        note: str | None = None, output_digest: str | None = None, lease: str | None = None,
+        **changes: Any,
     ) -> tuple[Operation, ...]:
         # Sample: Move E-1 from RUNNING to SUBMITTING. Another controller took it. The write conflicts.
+        # Sample: Move E-1 to LOST with lease 10:00:30. Its owner renewed the lease to 10:01:00. The write conflicts.
         if state in ENDED:
             changes["ended_at"] = utc_now()
         return (
             Update(
                 "execution", (row.tenant, row.id),
                 {"state": state, "reason_code": reason, **changes},
-                {"state": row.state, "generation": row.generation},
+                {"state": row.state, "generation": row.generation,
+                 **({"lease_until": lease} if lease else {})},
             ),
             self._event(row.tenant, row.id, "STATE", state, actor, reason, note, output_digest),
         )
@@ -486,6 +490,45 @@ class Controller:
         self.store.write(*self._move(row, "SUBMITTING", self.name))
         return self.finish(self.get(row.tenant, row.id))
 
+    @contextmanager
+    def _leased(self, row: Execution) -> Iterator[None]:
+        # Sample: The submission of E-1 needs 60 s and the lease is 30 s. Renew it at once and then each second.
+        # Sample: Another host already marked E-1 LOST. Raise StoreConflictError before the submission starts.
+        def renew() -> None:
+            self.store.write(Update(
+                "execution", (row.tenant, row.id), {"lease_until": _later(self.lease_seconds)},
+                {"state": row.state, "generation": row.generation},
+            ))
+
+        def beat() -> None:
+            # Sample: The store does not answer one time. Try again. The state changed. Stop.
+            while not done.wait(min(1.0, self.lease_seconds / 4)):
+                try:
+                    renew()
+                except StoreConflictError:
+                    return
+                except StoreUnavailableError:
+                    continue
+
+        renew()
+        done = threading.Event()
+        worker = threading.Thread(target=beat, daemon=True)
+        worker.start()
+        try:
+            yield
+        finally:
+            done.set()
+            worker.join()
+
+    def _held_again(self, row: Execution) -> str:
+        # Sample: E-1 has the same damaged manifest. Keep HOLD and end the lease. A person cancelled E-1. Return CANCELLED.
+        with suppress(StoreConflictError):
+            self.store.write(Update(
+                "execution", (row.tenant, row.id), {"lease_until": utc_now()},
+                {"state": "HOLD", "generation": row.generation},
+            ))
+        return self.get(row.tenant, row.id).state
+
     def _fail(self, row: Execution, reason: str, log: str = "") -> str:
         # Sample: The command returns 3. Check FAILED, reason EXIT_3, the log end, and no container.
         digest = hashlib.sha256(log.encode()).hexdigest() if log else None
@@ -497,26 +540,29 @@ class Controller:
     def finish(self, row: Execution) -> str:
         # Sample: The artifact folder is full. Check HOLD. Free space. Finish again. Check DESTROYED.
         try:
-            submission = submit(
-                self.store, self.artifacts, row, self._folder(row.tenant, row.id) / "out",
-                self._move(row, "SUBMITTED", self.name),
-            )
+            with self._leased(row):
+                submission = submit(
+                    self.store, self.artifacts, row, self._folder(row.tenant, row.id) / "out",
+                    self._move(row, "SUBMITTED", self.name),
+                )
         except StoreConflictError as error:
             now = self.get(row.tenant, row.id)
             if (now.state, now.generation) != (row.state, row.generation):
                 raise
-            if row.state != "HOLD":
-                self.store.write(
-                    *self._move(row, "HOLD", self.name, "MANIFEST_REFUSED", str(error)[:900])
-                )
+            if row.state == "HOLD":
+                return self._held_again(row)
+            self.store.write(
+                *self._move(row, "HOLD", self.name, "MANIFEST_REFUSED", str(error)[:900])
+            )
             return "HOLD"
         except StoreUnavailableError:
             raise
         except Exception as error:
+            if row.state == "HOLD":
+                return self._held_again(row)
             reason = "STORAGE_ERROR" if isinstance(error, OSError) else "MANIFEST_REFUSED"
-            if row.state != "HOLD":
-                note = str(error)[:900] if isinstance(error, ManifestError) else type(error).__name__
-                self.store.write(*self._move(row, "HOLD", self.name, reason, note))
+            note = str(error)[:900] if isinstance(error, ManifestError) else type(error).__name__
+            self.store.write(*self._move(row, "HOLD", self.name, reason, note))
             return "HOLD"
         self._auto_accept(row, submission.id)
         return self._destroy(self.get(row.tenant, row.id))
@@ -586,24 +632,27 @@ class Controller:
 
     def _recover(self, row: Execution) -> str:
         # Sample: E-1 is SUBMITTED. Destroy it. E-2 is RUNNING with full output. Submit it. E-3 has no output. Mark it LOST.
+        # Sample: E-4 is on HOLD and its output is on host 1. Host 2 leaves it. After the hold time, host 2 marks it LOST.
+        # Sample: Host 1 renews the lease of E-5 after this read. The change to LOST conflicts.
         held = (self._folder(row.tenant, row.id) / "out").is_dir()
         if row.state == "SUBMITTED":
             submission = self.store.one("submission", row.tenant, execution_id=row.id)
             if submission is not None:
                 self._auto_accept(row, submission.id)
             return self._destroy(row)
-        if held:
-            events = self.store.rows(
-                "execution_event", row.tenant, execution_id=row.id, state="HOLD", limit=1
-            )
-            if events and _later(-self.policy.hold_seconds) > events[0].created_at:
-                self.store.write(*self._move(row, "FAILED", self.name, "HOLD_EXPIRED"))
-                self._clean(row)
-                return "FAILED"
+        events = self.store.rows(
+            "execution_event", row.tenant, execution_id=row.id, state="HOLD", limit=1
+        )
+        expired = bool(events) and _later(-self.policy.hold_seconds) > events[0].created_at
+        if held and not expired:
             return self.finish(row)
-        self.store.write(*self._move(row, "LOST", self.name, "CONTROLLER_LOST"))
+        if row.state == "HOLD" and not expired:
+            return "HOLD"
+        state, reason = ("FAILED", "HOLD_EXPIRED") if held else (
+            "LOST", "HOLD_HOST_LOST" if row.state == "HOLD" else "CONTROLLER_LOST")
+        self.store.write(*self._move(row, state, self.name, reason, lease=row.lease_until))
         self._clean(row)
-        return "LOST"
+        return state
 
     def retry(self, tenant: str, execution_id: str, source: Path, spec: BoxSpec) -> Execution:
         # Sample: E-1 is LOST. Request attempt 2 two times. Return one new box with parent E-1.

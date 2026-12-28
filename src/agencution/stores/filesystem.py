@@ -19,6 +19,7 @@ from agencution.stores.sqlite import SqliteStore
 
 def _encode(operation: Operation) -> dict[str, Any]:
     # Sample: Encode the insert of F-1. Return its table name and its row.
+    # Sample: Encode LOST for E-1 with an expected lease time. Leave out the lease time. The store opens again.
     if isinstance(operation, Insert):
         return {"insert": table_of(operation.record), "row": to_dict(operation.record)}
     return {
@@ -27,6 +28,7 @@ def _encode(operation: Operation) -> dict[str, Any]:
         "changes": operation.changes,
         "expect": {
             k: list(v) if isinstance(v, tuple) else v for k, v in operation.expect.items()
+            if k != "lease_until"
         },
     }
 

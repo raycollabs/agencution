@@ -214,7 +214,8 @@ def submit(
         for name, digest in files.items():
             artifacts.put(execution.tenant, folder / name, digest)
         try:
-            store.write(*operations, *also)
+            # Sample: Another host marks E-1 LOST during this write. It waits for the row. Then its change is refused.
+            store.write(*also, *operations)
             held = submission
         except StoreConflictError as error:
             held = store.one("submission", execution.tenant, id=submission.id)
