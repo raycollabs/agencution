@@ -38,7 +38,7 @@ with AgencutionSandbox(controller.open(row)) as box:
 
 ## Limits
 
-- The Agencution gateway does not count the model cost of the agent, because the model calls do not come from the box. Set a limit at your model supplier.
+- The Agencution gateway does not count the model cost of the agent by default, because the model calls do not come from the box. Set a limit at your model supplier. `bench/deep.py` shows how to send the calls through the gateway, so that the cost limits of Agencution apply.
 - If LangSmith tracing is on, LangChain sends the prompts and results to LangSmith. Agencution does not control this.
 - The path check finds mistakes. It is not the isolation. A command can change each file that the box user can change.
 - One file can have 50 MB. Large files move in parts, and each part counts as one command.
